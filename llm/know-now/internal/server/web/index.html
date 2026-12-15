@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>know-now · Offline Searchable Knowledge Base</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <div>
+        <h1>know-now</h1>
+        <p class="subtitle">Local Searchable Knowledge · EmbeddingGemma 2 + Gemma 4</p>
+      </div>
+    </div>
+
+    <div class="status-strip" id="statusStrip">
+      <span class="pill" id="pillLLM">LLM: loading...</span>
+      <span class="pill" id="pillEmbed">Embedder: loading...</span>
+      <span class="pill pill-muted" id="pillStats">0 sources · 0 chunks</span>
+    </div>
+
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-secondary hidden" id="btnSync" title="Rescan configured local directories">Sync Folders</button>
+      <button type="button" class="btn btn-primary" id="btnLoadSamples">Load Sample Workspace</button>
+      <button type="button" class="btn btn-ghost" id="btnTheme" title="Toggle light/dark theme">Light</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Pane: Knowledge Sources -->
+    <aside class="pane pane-sources">
+      <div class="pane-header">
+        <h2>Sources</h2>
+        <button type="button" class="btn btn-sm" id="btnNewNote">+ Note</button>
+      </div>
+
+      <div class="dropzone" id="dropzone" tabindex="0">
+        <input type="file" id="fileInput" multiple accept=".md,.markdown,.txt,.json,.yaml,.yml,.csv,.log,.go,.sql,.toml,.sh,.py,.ts,.js,.xml,.ini,.conf,.png,.jpg,.jpeg,.webp,.gif,.wav,.mp3,.ogg,.flac,.m4a,.aac" hidden>
+        <div class="dropzone-title">Drop files or click to ingest</div>
+        <div class="dropzone-sub">Markdown / Text · PNG / JPEG · WAV / MP3 voice memos</div>
+      </div>
+
+      <div class="note-composer hidden" id="noteComposer">
+        <input type="text" id="noteTitle" placeholder="Title (e.g. field-notes.md)">
+        <textarea id="noteContent" rows="4" placeholder="Paste Markdown or technical notes..."></textarea>
+        <div class="note-actions">
+          <button type="button" class="btn btn-sm btn-primary" id="btnSaveNote">Index Note</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btnCancelNote">Cancel</button>
+        </div>
+      </div>
+
+      <div class="collection-bar">
+        <label for="collectionFilter">Collection</label>
+        <select id="collectionFilter" class="collection-select">
+          <option value="">All collections</option>
+        </select>
+      </div>
+
+      <div class="scope-bar">
+        <span id="scopeSummary">All sources selected</span>
+        <div class="scope-links">
+          <button type="button" class="link-btn" id="btnSelectAll">All</button>
+          <button type="button" class="link-btn" id="btnSelectNone">Clear</button>
+        </div>
+      </div>
+
+      <ul class="source-list" id="sourceList"></ul>
+    </aside>
+
+    <!-- Center Pane: Chat & Fast vs. Thinking Compare -->
+    <section class="pane pane-chat">
+      <div class="pane-header chat-controls">
+        <div class="mode-switch" role="group" aria-label="Retrieval mode">
+          <button type="button" class="seg-btn active" data-mode="hybrid" id="modeHybrid">Grounded Search</button>
+          <button type="button" class="seg-btn" data-mode="agentic" id="modeAgentic">Agentic Tools</button>
+        </div>
+
+        <div class="chat-toggles">
+          <label class="toggle-chip">
+            <input type="checkbox" id="chkThinking">
+            <span>Thinking</span>
+          </label>
+          <button type="button" class="btn btn-sm btn-ghost" id="btnClearChat">Clear</button>
+        </div>
+      </div>
+
+      <div class="chat-feed" id="chatFeed">
+        <div class="empty-state" id="emptyState">
+          <h3>Offline Multimodal Knowledge Workspace</h3>
+          <p>
+            Search across Markdown notes, embedded architecture diagrams, and transcribed voice memos locally on Gemma 4 and EmbeddingGemma 2.
+          </p>
+          <div class="starter-actions">
+            <button type="button" class="btn btn-primary" id="btnEmptySamples">Load Kestrel-X4 Sample Workspace (4 docs + 2 diagrams)</button>
+          </div>
+          <div class="starter-chips">
+            <button type="button" class="chip" data-prompt="What triggers thermal throttling on Kestrel-X4, and what peak temperature happened in September 2026?">Thermal throttling &amp; Sept 2026 outage</button>
+            <button type="button" class="chip" data-prompt="Inspect the architecture diagram and trace how frames flow from sensors to SCADA alerts.">Trace pipeline from architecture PNG</button>
+            <button type="button" class="chip" data-prompt="Compare IDLE, CPU-ML, and GPU-VLM power draw and temperatures from the thermal envelope chart.">Compare power &amp; temps on chart</button>
+            <button type="button" class="chip" data-prompt="How do air-gapped field nodes receive updated .litertlm bundles over satellite links?">Air-gapped delta sync runbook</button>
+          </div>
+        </div>
+      </div>
+
+      <form class="composer" id="chatForm">
+        <textarea id="questionInput" rows="2" placeholder="Ask a question across your local docs, diagrams, and voice memos... (Enter to send, Shift+Enter for newline)"></textarea>
+        <div class="composer-bar">
+          <span class="hint" id="modeHint">Grounded mode retrieves top passages + matched diagrams via RRF before Gemma 4 streams.</span>
+          <div class="composer-buttons">
+            <button type="button" class="btn btn-ghost hidden" id="btnStop">Stop</button>
+            <button type="button" class="btn btn-secondary" id="btnCompare" title="Run Fast and Thinking passes side-by-side on the same retrieved context">Compare Fast vs. Thinking</button>
+            <button type="submit" class="btn btn-primary" id="btnSend">Ask</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- Right Pane: Evidence Drawer & Live Retrieval Knobs -->
+    <aside class="pane pane-evidence">
+      <div class="pane-header">
+        <h2>Evidence &amp; Retrieval</h2>
+        <span class="badge badge-muted" id="evidenceCount">0 hits</span>
+      </div>
+
+      <details class="knobs-panel" open>
+        <summary>Retrieval &amp; Vision Controls</summary>
+        <div class="knobs-grid">
+          <label class="knob">
+            <span>Top-K: <strong id="valTopK">5</strong></span>
+            <input type="range" id="optTopK" min="2" max="10" step="1" value="5">
+          </label>
+          <label class="knob">
+            <span>Balance (0=BM25 · 1=Vec): <strong id="valAlpha">0.50</strong></span>
+            <input type="range" id="optAlpha" min="0" max="1" step="0.1" value="0.5">
+          </label>
+          <label class="knob">
+            <span>Matryoshka Dim</span>
+            <select id="optDim">
+              <option value="0" selected>Full vector</option>
+              <option value="512">512 dims</option>
+              <option value="256">256 dims</option>
+            </select>
+          </label>
+          <label class="knob">
+            <span>Visual Budget</span>
+            <select id="optVisionBudget">
+              <option value="70">70 tok (Fast scan)</option>
+              <option value="280" selected>280 tok (Balanced)</option>
+              <option value="560">560 tok (High-res OCR)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="search-preview-row">
+          <input type="text" id="previewQuery" placeholder="Test retrieval without running LLM...">
+          <button type="button" class="btn btn-sm" id="btnSearchOnly">Search</button>
+        </div>
+      </details>
+
+      <div class="evidence-list" id="evidenceList">
+        <div class="evidence-empty">Run a query or Search preview to inspect BM25 ranks, cosine similarity scores, and matched diagrams.</div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Source Preview Modal -->
+  <div class="modal-backdrop hidden" id="previewModal" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modalTitle">Preview</h3>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnCloseModal">Close</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

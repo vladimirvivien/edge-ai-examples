@@ -23,6 +23,12 @@ Examples are organized by domain track. Each example lives in its own isolated G
 | `docs/` | Shared setup, hardware acceleration, LoRA export, and module authoring guides |
 | `scripts/` | Cross-module verification runner shared by `Makefile` and GitHub Actions |
 
+## Examples
+
+| Module | Stack | Summary |
+| :--- | :--- | :--- |
+| [`llm/know-now`](llm/know-now/README.md) | `litertlm-go`, `modernc.org/sqlite`, `net/http` | Offline multimodal knowledge search CLI and aggregation service (`know-now`) combining SQLite FTS5, `EmbeddingGemma 2`, incremental directory sync, `Gemma 4` tool calling, audio transcription, and Fast vs. Thinking comparison |
+
 ## Prerequisites
 
 - **Go `1.27+`** for compiling and running modules with `CGO_ENABLED=0`.
