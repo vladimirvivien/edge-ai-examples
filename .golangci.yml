@@ -1,0 +1,36 @@
+# Shared lint configuration for edge-ai-examples (golangci-lint v2 schema).
+#
+# Run across all modules: make lint
+# Run inside one module:  golangci-lint run --config ../../.golangci.yml ./...
+
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - unused
+    - ineffassign
+    - misspell
+    - unconvert
+    - gocritic
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/vladimirvivien/edge-ai-examples

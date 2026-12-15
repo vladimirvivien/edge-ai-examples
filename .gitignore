@@ -1,0 +1,68 @@
+# Go build and test artifacts
+*.exe
+*.test
+*.out
+coverage.txt
+coverage.html
+/vendor/
+/bin/
+**/bin/
+
+# Go workspace files
+go.work
+go.work.sum
+
+# Native shared libraries and staged runtimes
+/lib/
+/dist/
+/dist-*/
+*.dll
+*.so
+*.dylib
+*.a
+
+# Downloaded model artifacts (allow small committed test fixtures under testdata/)
+*.tflite
+*.litertlm
+*.task
+*.gguf
+*.safetensors
+!**/testdata/*.tflite
+
+# Generated media, recordings, and local databases
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.sqlite
+*.sqlite3
+*.db
+!**/testdata/*.png
+!**/testdata/*.jpg
+!**/testdata/*.wav
+
+# Python / notebook local artifacts
+.venv/
+venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Coverage and PGO profiles
+*.profraw
+*.profdata
+
+# Local environment, secrets, and caches
+.env
+.env.local
+.cache/
+**/.cache/
+/site/
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
