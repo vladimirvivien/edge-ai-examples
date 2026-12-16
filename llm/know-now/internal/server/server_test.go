@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -50,6 +51,12 @@ func (s *stubEmbedder) EmbedImage(_ context.Context, _ []byte, _ string) ([]floa
 		return nil, s.err
 	}
 	return []float32{0.1, 0.2, 0.9, 0}, nil
+}
+func (s *stubEmbedder) EmbedImages(ctx context.Context, imgs []engine.ImageInput) ([]float32, error) {
+	if len(imgs) == 0 {
+		return s.EmbedImage(ctx, nil, "")
+	}
+	return s.EmbedImage(ctx, imgs[0].Data, imgs[0].MIME)
 }
 
 type stubGenerator struct{}
@@ -135,15 +142,20 @@ func TestServerRoutesAndSSE(t *testing.T) {
 	if strings.Contains(string(htmlBytes), "https://") || strings.Contains(string(htmlBytes), "http://") {
 		t.Fatalf("embedded UI must not reference external CDN URLs")
 	}
-
-	// Load bundled samples.
-	resp, err = http.Post(ts.URL+"/api/samples/load", "application/json", nil)
-	if err != nil {
-		t.Fatalf("POST /api/samples/load: %v", err)
+	if !strings.Contains(string(htmlBytes), "pillIndexing") || !strings.Contains(string(htmlBytes), "indexingBanner") {
+		t.Fatalf("embedded UI missing indexing progress elements")
 	}
+
+	// Status endpoint exposes idle indexing progress metadata.
+	resp, err = http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET /api/status: %v", err)
+	}
+	var stPayload kb.Status
+	decErr := json.NewDecoder(resp.Body).Decode(&stPayload)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("load samples status=%d", resp.StatusCode)
+	if decErr != nil || resp.StatusCode != http.StatusOK || stPayload.Indexing.Active {
+		t.Fatalf("unexpected /api/status response: status=%d err=%v payload=%+v", resp.StatusCode, decErr, stPayload)
 	}
 
 	// Upload note via multipart upload.
@@ -381,5 +393,222 @@ func TestServerBusyMaps429(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "2" {
 		t.Fatalf("expected 429 with Retry-After=2, got status=%d retry=%q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+}
+
+func TestServerVideoRawAndChunkFrameRoutes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "video.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	vidPath := filepath.Join(t.TempDir(), "rack-walkthrough.mp4")
+	vidBytes := []byte("FAKE-MP4-VIDEO-BYTES")
+	if writeErr := os.WriteFile(vidPath, vidBytes, 0o600); writeErr != nil {
+		t.Fatalf("WriteFile video: %v", writeErr)
+	}
+
+	poster := []byte{0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22}
+	_, err = st.UpsertSource(ctx, store.SourceInput{
+		ID:         "vid-1",
+		Name:       "rack-walkthrough.mp4",
+		Kind:       "video",
+		MIME:       "video/mp4",
+		Origin:     "file",
+		SourcePath: vidPath,
+		SizeBytes:  int64(len(vidBytes)),
+		Summary:    "Video segment 00:00-00:30 (rack-walkthrough.mp4)",
+		Chunks: []store.ChunkInput{
+			{
+				Index:     0,
+				Heading:   "00:00-00:30",
+				Content:   "Video segment 00:00-00:30 (rack-walkthrough.mp4): LED panel test.",
+				Embedding: []float32{0.8, 0.2, 0.1, 0},
+				Frames: []store.FrameInput{
+					{Index: 0, MIME: "image/jpeg", Data: poster},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertSource: %v", err)
+	}
+
+	_, hits, err := st.GetSourceChunks(ctx, "vid-1")
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("GetSourceChunks: hits=%+v err=%v", hits, err)
+	}
+	chunkID := hits[0].ChunkID
+
+	svc := kb.NewService(st, &stubEmbedder{}, &stubGenerator{})
+	srv, err := New(svc)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Invalid chunk ID returns 400.
+	resp, err := http.Get(ts.URL + "/api/chunks/notanint/frame")
+	if err != nil {
+		t.Fatalf("GET invalid chunk frame: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid chunk id, got %d", resp.StatusCode)
+	}
+
+	// Valid chunk frame returns 200 image/jpeg.
+	resp, err = http.Get(ts.URL + "/api/chunks/" + strconvFormatInt(chunkID) + "/frame")
+	if err != nil {
+		t.Fatalf("GET valid chunk frame: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "image/jpeg" || !bytes.Equal(body, poster) {
+		t.Fatalf("unexpected chunk frame response: status=%d ct=%q len=%d", resp.StatusCode, resp.Header.Get("Content-Type"), len(body))
+	}
+
+	// Video raw endpoint serves the on-disk video file directly via http.ServeFile.
+	resp, err = http.Get(ts.URL + "/api/sources/vid-1/raw")
+	if err != nil {
+		t.Fatalf("GET raw video file: %v", err)
+	}
+	rawBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "video/mp4" || !bytes.Equal(rawBody, vidBytes) {
+		t.Fatalf("unexpected video raw response: status=%d ct=%q len=%d", resp.StatusCode, resp.Header.Get("Content-Type"), len(rawBody))
+	}
+
+	// Deleting the video source cascades deletion to chunk_frames without deleting the original -dir file.
+	reqDel, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/sources/vid-1", nil)
+	resp, err = http.DefaultClient.Do(reqDel)
+	if err != nil {
+		t.Fatalf("DELETE vid-1: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE vid-1 status=%d", resp.StatusCode)
+	}
+
+	resp, err = http.Get(ts.URL + "/api/chunks/" + strconvFormatInt(chunkID) + "/frame")
+	if err != nil {
+		t.Fatalf("GET deleted chunk frame: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after delete cascade, got %d", resp.StatusCode)
+	}
+	if _, statErr := os.Stat(vidPath); statErr != nil {
+		t.Fatalf("expected original -dir video file preserved on disk: %v", statErr)
+	}
+}
+
+func strconvFormatInt(v int64) string {
+	return strconv.FormatInt(v, 10)
+}
+
+func TestServerPendingModelsReturns503AndTransitionsReady(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "pending-server.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("store.Close: %v", closeErr)
+		}
+	})
+
+	svc := kb.NewService(st, nil, nil, kb.WithPendingModels(true))
+	srv, err := New(svc)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Embedded UI loads immediately with model-loading indicators and no external URLs.
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	htmlBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	htmlStr := string(htmlBytes)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(htmlStr, "pillModels") || !strings.Contains(htmlStr, "modelsBanner") {
+		t.Fatalf("unexpected pending index response: status=%d", resp.StatusCode)
+	}
+	if strings.Contains(htmlStr, "https://") || strings.Contains(htmlStr, "http://") {
+		t.Fatalf("embedded UI must not reference external CDN URLs")
+	}
+
+	// /api/status reports pending model state.
+	resp, err = http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET /api/status pending: %v", err)
+	}
+	var stPending kb.Status
+	decErr := json.NewDecoder(resp.Body).Decode(&stPending)
+	_ = resp.Body.Close()
+	if decErr != nil || resp.StatusCode != http.StatusOK || !stPending.LLMEnabled || !stPending.Models.Loading {
+		t.Fatalf("unexpected pending /api/status: status=%d err=%v payload=%+v", resp.StatusCode, decErr, stPending)
+	}
+
+	// Chat, compare, and vector search reject cleanly with 503 + code=models_loading while loading.
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{path: "/api/chat", body: `{"question":"hello"}`},
+		{path: "/api/compare", body: `{"question":"hello"}`},
+		{path: "/api/search", body: `{"query":"thermal"}`},
+	} {
+		resp, err = http.Post(ts.URL+tc.path, "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("POST %s pending: %v", tc.path, err)
+		}
+		errBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "2" ||
+			!strings.Contains(string(errBody), `"code":"models_loading"`) {
+			t.Fatalf("expected 503 models_loading on %s, got status=%d retry=%q body=%q",
+				tc.path, resp.StatusCode, resp.Header.Get("Retry-After"), string(errBody))
+		}
+	}
+
+	// Provision models dynamically and verify endpoints transition to ready.
+	svc.SetEmbedder(&stubEmbedder{})
+	svc.SetGenerator(&stubGenerator{})
+	svc.SetModelsReady()
+	if _, ingErr := svc.IngestText(ctx, "", "note.md", "text/markdown", "# Thermal\n\nThrottling starts at 85C."); ingErr != nil {
+		t.Fatalf("IngestText: %v", ingErr)
+	}
+
+	resp, err = http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("GET /api/status ready: %v", err)
+	}
+	var stReady kb.Status
+	decErr = json.NewDecoder(resp.Body).Decode(&stReady)
+	_ = resp.Body.Close()
+	if decErr != nil || resp.StatusCode != http.StatusOK || stReady.Models.Loading || stReady.Models.Phase != "ready" {
+		t.Fatalf("unexpected ready /api/status: status=%d err=%v payload=%+v", resp.StatusCode, decErr, stReady)
+	}
+
+	resp, err = http.Post(ts.URL+"/api/chat", "application/json", strings.NewReader(`{"question":"thermal throttling?"}`))
+	if err != nil {
+		t.Fatalf("POST /api/chat ready: %v", err)
+	}
+	sseBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(sseBytes), "event: done") {
+		t.Fatalf("unexpected ready chat response: status=%d body=%q", resp.StatusCode, string(sseBytes))
 	}
 }

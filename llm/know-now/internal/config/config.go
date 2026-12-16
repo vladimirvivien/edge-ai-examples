@@ -71,7 +71,6 @@ type Config struct {
 	VisualTokenBudget int     `json:"visual_token_budget"`
 
 	// Knowledge aggregation and directory sync settings.
-	LoadSamples  bool           `json:"load_samples"`
 	SyncInterval string         `json:"sync_interval"`
 	MaxDepth     int            `json:"max_depth"`
 	MaxFileBytes int64          `json:"max_file_bytes"`
@@ -103,7 +102,6 @@ func Defaults() Config {
 		Alpha:             0.5,
 		Dim:               0,
 		VisualTokenBudget: 280,
-		LoadSamples:       false,
 		SyncInterval:      "",
 		MaxDepth:          defaultMaxDepth,
 		MaxFileBytes:      defaultMaxFileBytes,

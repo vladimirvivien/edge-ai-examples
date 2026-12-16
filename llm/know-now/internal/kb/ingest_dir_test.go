@@ -7,15 +7,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/vladimirvivien/edge-ai-examples/llm/know-now/internal/engine"
 	"github.com/vladimirvivien/edge-ai-examples/llm/know-now/internal/store"
 )
 
 type countingEmbedder struct {
 	fakeEmbedder
-	batchCalls int
-	imageCalls int
+	batchCalls      int
+	imageCalls      int
+	multiImageCalls int
 }
 
 func (c *countingEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
@@ -26,6 +30,11 @@ func (c *countingEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]
 func (c *countingEmbedder) EmbedImage(ctx context.Context, data []byte, mime string) ([]float32, error) {
 	c.imageCalls++
 	return c.fakeEmbedder.EmbedImage(ctx, data, mime)
+}
+
+func (c *countingEmbedder) EmbedImages(ctx context.Context, imgs []engine.ImageInput) ([]float32, error) {
+	c.multiImageCalls++
+	return c.fakeEmbedder.EmbedImages(ctx, imgs)
 }
 
 func newTestKBWithCounter(t *testing.T, withLLM bool, opts ...ServiceOption) (*Service, *countingEmbedder) {
@@ -156,6 +165,99 @@ func TestSyncDirDepthLimitsIgnoresAndGlobs(t *testing.T) {
 	}
 	if ContainsAudioFiles([]SyncSourceSpec{{Path: root, MaxDepth: 0}}) {
 		t.Fatalf("did not expect audio files at depth 0")
+	}
+}
+
+type blockingEmbedder struct {
+	fakeEmbedder
+	startedOnce sync.Once
+	started     chan struct{}
+	release     chan struct{}
+}
+
+func (b *blockingEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	b.startedOnce.Do(func() {
+		close(b.started)
+	})
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return b.fakeEmbedder.EmbedBatch(ctx, texts)
+}
+
+func TestSyncDirReportsLiveIndexingStatus(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "live.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	root := t.TempDir()
+	writeFileTree(t, root, map[string]string{
+		"a.md": "# Alpha\n\nThermal spec alpha.",
+		"b.md": "# Beta\n\nThermal spec beta.",
+	})
+
+	emb := &blockingEmbedder{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	svc := NewService(st, emb, nil)
+
+	type syncOutcome struct {
+		rep SyncReport
+		err error
+	}
+	doneCh := make(chan syncOutcome, 1)
+	go func() {
+		rep, syncErr := svc.SyncDir(ctx, SyncSourceSpec{
+			Path:       root,
+			Collection: "docs",
+		})
+		doneCh <- syncOutcome{rep: rep, err: syncErr}
+	}()
+
+	select {
+	case <-emb.started:
+	case <-time.After(5 * time.Second):
+		close(emb.release)
+		t.Fatalf("timed out waiting for SyncDir to enter EmbedBatch")
+	}
+
+	stLive, err := svc.Status(ctx)
+	if err != nil {
+		close(emb.release)
+		t.Fatalf("Status during active sync: %v", err)
+	}
+	if !stLive.Indexing.Active || stLive.Indexing.Total != 2 || stLive.Indexing.Collection != "docs" || stLive.Indexing.CurrentPath == "" {
+		close(emb.release)
+		t.Fatalf("unexpected active indexing status: %+v", stLive.Indexing)
+	}
+
+	close(emb.release)
+
+	var out syncOutcome
+	select {
+	case out = <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for SyncDir completion")
+	}
+	if out.err != nil || out.rep.Indexed != 2 {
+		t.Fatalf("unexpected SyncDir outcome: rep=%+v err=%v", out.rep, out.err)
+	}
+
+	stDone, err := svc.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status after sync: %v", err)
+	}
+	if stDone.Indexing.Active || stDone.Indexing.Total != 2 || stDone.Indexing.Processed != 2 ||
+		stDone.Indexing.Indexed != 2 || stDone.Indexing.CurrentPath != "" || stDone.Indexing.LastError != "" {
+		t.Fatalf("unexpected post-sync indexing status: %+v", stDone.Indexing)
 	}
 }
 

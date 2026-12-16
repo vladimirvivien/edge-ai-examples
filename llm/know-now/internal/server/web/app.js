@@ -1,13 +1,27 @@
 (() => {
   "use strict";
 
+  const POLL_ACTIVE_MS = 2000;
+  const POLL_IDLE_MS = 10000;
+
   const state = {
     mode: "hybrid",
     sources: [],
     collections: [],
     selectedCollection: "",
     selectedIDs: new Set(),
+    knownSourceIDs: new Set(),
     llmEnabled: true,
+    models: null,
+    modelsLoading: false,
+    isIndexing: false,
+    indexing: null,
+    syncInFlight: false,
+    refreshInFlight: false,
+    refreshPromise: null,
+    pollTimer: null,
+    lastSourcesSig: "",
+    lastCollectionsSig: "",
     abortController: null,
     currentHits: [],
   };
@@ -16,19 +30,23 @@
     pillLLM: document.getElementById("pillLLM"),
     pillEmbed: document.getElementById("pillEmbed"),
     pillStats: document.getElementById("pillStats"),
+    pillModels: document.getElementById("pillModels"),
+    pillModelsSpinner: document.getElementById("pillModelsSpinner"),
+    pillModelsText: document.getElementById("pillModelsText"),
+    pillIndexing: document.getElementById("pillIndexing"),
+    pillIndexingText: document.getElementById("pillIndexingText"),
     btnSync: document.getElementById("btnSync"),
-    btnLoadSamples: document.getElementById("btnLoadSamples"),
-    btnEmptySamples: document.getElementById("btnEmptySamples"),
     btnTheme: document.getElementById("btnTheme"),
     dropzone: document.getElementById("dropzone"),
     fileInput: document.getElementById("fileInput"),
-    btnNewNote: document.getElementById("btnNewNote"),
-    noteComposer: document.getElementById("noteComposer"),
-    noteTitle: document.getElementById("noteTitle"),
-    noteContent: document.getElementById("noteContent"),
-    btnSaveNote: document.getElementById("btnSaveNote"),
-    btnCancelNote: document.getElementById("btnCancelNote"),
     collectionFilter: document.getElementById("collectionFilter"),
+    indexingBanner: document.getElementById("indexingBanner"),
+    indexingBannerText: document.getElementById("indexingBannerText"),
+    indexingProgressFill: document.getElementById("indexingProgressFill"),
+    modelsBanner: document.getElementById("modelsBanner"),
+    modelsBannerSpinner: document.getElementById("modelsBannerSpinner"),
+    modelsBannerText: document.getElementById("modelsBannerText"),
+    modelsProgressTrack: document.getElementById("modelsProgressTrack"),
     scopeSummary: document.getElementById("scopeSummary"),
     btnSelectAll: document.getElementById("btnSelectAll"),
     btnSelectNone: document.getElementById("btnSelectNone"),
@@ -103,52 +121,226 @@
     el.btnTheme.textContent = theme === "dark" ? "Light" : "Dark";
   }
 
-  async function refreshStatusAndSources() {
-    try {
-      const [statusRes, srcRes] = await Promise.all([
-        fetch("/api/status"),
-        fetch("/api/sources"),
-      ]);
-      if (statusRes.ok) {
-        const st = await statusRes.json();
-        state.llmEnabled = st.llm_enabled !== false;
-        state.collections = st.collections || [];
-        el.btnSync.classList.toggle("hidden", !(st.sync_sources > 0));
-        if (state.llmEnabled) {
-          const llmMods = (st.llm.modalities || []).join("+");
-          el.pillLLM.textContent = `LLM: ${st.llm.name || "ready"} (${st.llm.backend}${llmMods ? " · " + llmMods : ""})`;
-          el.btnSend.disabled = false;
-          el.btnCompare.disabled = false;
-          el.chkThinking.disabled = false;
-          el.modeAgentic.disabled = false;
-        } else {
-          el.pillLLM.textContent = "LLM: disabled (search-only)";
-          el.btnSend.disabled = true;
-          el.btnCompare.disabled = true;
-          el.chkThinking.disabled = true;
-          el.modeAgentic.disabled = true;
-          el.modeHint.textContent = "Search-only mode (-no-llm): use the Search preview on the right.";
-        }
-        el.pillEmbed.textContent = `Embed: ${st.embedder.name || "ready"}`;
-        el.pillStats.textContent = `${st.stats.sources} sources · ${st.stats.chunks} chunks`;
-        renderCollectionFilter();
-      }
-      if (srcRes.ok) {
-        const data = await srcRes.json();
-        const previousIDs = new Set(state.sources.map((s) => s.id));
-        state.sources = data.sources || [];
-        if (previousIDs.size === 0 && state.selectedIDs.size === 0) {
-          state.sources.forEach((s) => state.selectedIDs.add(s.id));
-        } else {
-          state.sources.forEach((s) => {
-            if (!previousIDs.has(s.id)) state.selectedIDs.add(s.id);
-          });
-        }
-        renderSources();
-      }
-    } catch (err) {
-      showToast(`Status error: ${err.message}`);
+  function computeSourcesSig() {
+    return JSON.stringify([
+      state.sources.length === 0 ? state.isIndexing : "",
+      state.selectedCollection,
+      state.sources.map((s) => [
+        s.id,
+        s.updated_at || s.created_at || "",
+        s.chunk_count,
+        s.collection || "",
+        s.size_bytes,
+      ]),
+    ]);
+  }
+
+  function renderModelsStatus(models) {
+    const loading = Boolean(models && models.loading);
+    const failed = Boolean(models && models.phase === "error");
+    const showBanner = loading || failed;
+
+    el.pillModels.classList.toggle("hidden", !showBanner);
+    el.modelsBanner.classList.toggle("hidden", !showBanner);
+    el.pillModels.classList.toggle("is-error", failed);
+    el.modelsBanner.classList.toggle("is-error", failed);
+    el.pillModelsSpinner.classList.toggle("hidden", failed);
+    el.modelsBannerSpinner.classList.toggle("hidden", failed);
+    el.modelsProgressTrack.classList.toggle("hidden", failed);
+
+    if (failed) {
+      const errText = (models && models.error) ? models.error : "unknown error";
+      el.pillModelsText.textContent = "Models: error";
+      el.modelsBannerText.textContent = `Model setup failed: ${errText}`;
+    } else if (loading) {
+      const msg = (models && models.message) ? models.message : "Provisioning and loading local models...";
+      el.pillModelsText.textContent = msg;
+      el.modelsBannerText.textContent = msg;
     }
+
+    el.pillLLM.classList.toggle("pill-loading", Boolean(state.llmEnabled && loading && !(models && models.llm_ready)));
+    el.pillEmbed.classList.toggle("pill-loading", Boolean(loading && !(models && models.embedder_ready)));
+  }
+
+  function renderIndexingStatus(idx) {
+    const active = Boolean(idx && idx.active);
+    el.pillIndexing.classList.toggle("hidden", !active);
+    el.indexingBanner.classList.toggle("hidden", !active);
+
+    if (el.btnSync) {
+      el.btnSync.disabled = state.modelsLoading || active || state.syncInFlight;
+      if (state.modelsLoading) {
+        el.btnSync.textContent = "Waiting for models...";
+      } else if (active) {
+        el.btnSync.textContent = "Indexing...";
+      } else if (state.syncInFlight) {
+        el.btnSync.textContent = "Syncing...";
+      } else {
+        el.btnSync.textContent = "Sync Folders";
+      }
+    }
+
+    if (!active) {
+      el.indexingProgressFill.classList.remove("indeterminate");
+      el.indexingProgressFill.style.width = "0%";
+      el.indexingBanner.title = "";
+      return;
+    }
+
+    const total = idx.total || 0;
+    const processed = idx.processed || 0;
+    const curPath = idx.current_path || "";
+
+    if (total > 0) {
+      const pct = Math.min(100, Math.round((processed / total) * 100));
+      el.pillIndexingText.textContent = `Indexing ${processed}/${total}`;
+      el.indexingBannerText.textContent = `Indexing ${processed}/${total}${curPath ? ` · ${curPath}` : ""}`;
+      el.indexingProgressFill.classList.remove("indeterminate");
+      el.indexingProgressFill.style.width = `${pct}%`;
+    } else {
+      el.pillIndexingText.textContent = "Indexing...";
+      el.indexingBannerText.textContent = curPath ? `Indexing ${curPath}...` : "Scanning files...";
+      el.indexingProgressFill.classList.add("indeterminate");
+      el.indexingProgressFill.style.width = "";
+    }
+
+    const detailParts = [];
+    if (curPath) detailParts.push(curPath);
+    detailParts.push(`${idx.indexed || 0} added, ${idx.updated || 0} updated, ${idx.unchanged || 0} unchanged`);
+    el.indexingBanner.title = detailParts.join(" — ");
+  }
+
+  function scheduleNextPoll(delayOverride) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+    if (document.hidden) {
+      return;
+    }
+    const delay = typeof delayOverride === "number"
+      ? delayOverride
+      : ((state.modelsLoading || state.isIndexing || state.syncInFlight) ? POLL_ACTIVE_MS : POLL_IDLE_MS);
+    state.pollTimer = setTimeout(() => {
+      refreshStatusAndSources({ silent: true });
+    }, delay);
+  }
+
+  async function refreshStatusAndSources(opts = {}) {
+    if (state.refreshPromise) {
+      if (opts.silent) {
+        return;
+      }
+      try {
+        await state.refreshPromise;
+      } catch (_) {}
+    }
+
+    const run = (async () => {
+      state.refreshInFlight = true;
+      const wasModelsLoading = state.modelsLoading;
+      const wasIndexing = state.isIndexing;
+      try {
+        const [statusRes, srcRes] = await Promise.all([
+          fetch("/api/status", { cache: "no-store" }),
+          fetch("/api/sources", { cache: "no-store" }),
+        ]);
+        if (statusRes.ok) {
+          const st = await statusRes.json();
+          state.llmEnabled = st.llm_enabled !== false;
+          state.collections = st.collections || [];
+          state.models = st.models || null;
+          state.modelsLoading = Boolean(state.models && state.models.loading);
+          state.indexing = st.indexing || null;
+          state.isIndexing = Boolean(state.indexing && state.indexing.active);
+          el.btnSync.classList.toggle("hidden", !(st.sync_sources > 0));
+          renderModelsStatus(state.models);
+          renderIndexingStatus(state.indexing);
+          const m = state.models;
+          if (state.llmEnabled) {
+            if (m && m.phase === "error" && !m.llm_ready) {
+              el.pillLLM.textContent = "LLM: unavailable";
+            } else if (m && !m.llm_ready && m.loading) {
+              el.pillLLM.textContent = "LLM: loading...";
+            } else {
+              const llmMods = (st.llm.modalities || []).join("+");
+              el.pillLLM.textContent = `LLM: ${st.llm.name || "ready"} (${st.llm.backend}${llmMods ? " · " + llmMods : ""})`;
+            }
+            const busyStreaming = Boolean(state.abortController);
+            el.btnSend.disabled = busyStreaming;
+            el.btnCompare.disabled = busyStreaming;
+            el.chkThinking.disabled = false;
+            el.modeAgentic.disabled = false;
+          } else {
+            el.pillLLM.textContent = "LLM: disabled (search-only)";
+            el.btnSend.disabled = true;
+            el.btnCompare.disabled = true;
+            el.chkThinking.disabled = true;
+            el.modeAgentic.disabled = true;
+            el.modeHint.textContent = "Search-only mode (-no-llm): use Direct Document Search on the right.";
+          }
+          if (m && m.phase === "error" && !m.embedder_ready) {
+            el.pillEmbed.textContent = "Embed: unavailable";
+          } else if (m && !m.embedder_ready && m.loading) {
+            el.pillEmbed.textContent = "Embed: loading...";
+          } else {
+            el.pillEmbed.textContent = `Embed: ${st.embedder.name || "ready"}`;
+          }
+          el.pillStats.textContent = `${st.stats.sources} sources · ${st.stats.chunks} chunks`;
+          const collectionsSig = JSON.stringify(state.collections.map((c) => [c.name, c.sources, c.chunks]));
+          if (collectionsSig !== state.lastCollectionsSig) {
+            state.lastCollectionsSig = collectionsSig;
+            renderCollectionFilter();
+          }
+        }
+        if (srcRes.ok) {
+          const data = await srcRes.json();
+          state.sources = data.sources || [];
+          const currentIDs = new Set(state.sources.map((s) => s.id));
+          for (const id of Array.from(state.selectedIDs)) {
+            if (!currentIDs.has(id)) {
+              state.selectedIDs.delete(id);
+            }
+          }
+          for (const id of Array.from(state.knownSourceIDs)) {
+            if (!currentIDs.has(id)) {
+              state.knownSourceIDs.delete(id);
+            }
+          }
+          for (const s of state.sources) {
+            if (!state.knownSourceIDs.has(s.id)) {
+              state.knownSourceIDs.add(s.id);
+              state.selectedIDs.add(s.id);
+            }
+          }
+          if (computeSourcesSig() !== state.lastSourcesSig) {
+            renderSources();
+          }
+        }
+        if (wasModelsLoading && !state.modelsLoading) {
+          if (state.models && state.models.phase === "error") {
+            showToast("Model loading failed");
+          } else {
+            showToast("Models ready");
+          }
+        } else if (wasIndexing && !state.isIndexing && !state.syncInFlight && !opts.suppressCompleteToast) {
+          if (state.indexing && state.indexing.last_error) {
+            showToast(`Indexing finished with error: ${state.indexing.last_error}`);
+          } else {
+            showToast(`Indexing complete (${state.sources.length} sources)`);
+          }
+        }
+      } catch (err) {
+        if (!opts.silent) {
+          showToast(`Status error: ${err.message}`);
+        }
+      } finally {
+        state.refreshInFlight = false;
+        state.refreshPromise = null;
+        scheduleNextPoll();
+      }
+    })();
+
+    state.refreshPromise = run;
+    return run;
   }
 
   function renderCollectionFilter() {
@@ -178,10 +370,15 @@
   }
 
   function renderSources() {
+    state.lastSourcesSig = computeSourcesSig();
     el.sourceList.innerHTML = "";
     const visible = filteredSources();
     if (visible.length === 0) {
-      el.scopeSummary.textContent = state.sources.length === 0 ? "No sources indexed yet" : "No sources in selected collection";
+      if (state.sources.length === 0 && state.isIndexing) {
+        el.scopeSummary.textContent = "Indexing sources...";
+      } else {
+        el.scopeSummary.textContent = state.sources.length === 0 ? "No sources indexed yet" : "No sources in selected collection";
+      }
       return;
     }
 
@@ -202,7 +399,7 @@
       main.className = "source-main";
       main.addEventListener("click", () => openSourcePreview(src));
 
-      const badgeLabel = src.kind === "image" ? "IMG" : src.kind === "audio" ? "AUD" : "MD";
+      const badgeLabel = src.kind === "image" ? "IMG" : src.kind === "audio" ? "AUD" : src.kind === "video" ? "VID" : "MD";
       const badgeClass = `kind-badge kind-${src.kind}`;
       const colBadge = `<span class="collection-badge">${escapeHTML(src.collection || "default")}</span>`;
       const pathTitle = src.source_path ? `${src.name} (${src.source_path})` : src.name;
@@ -265,6 +462,10 @@
       el.modalBody.innerHTML = `<img src="${rawURL}" alt="${escapeHTML(src.name)}">`;
       return;
     }
+    if (src.kind === "video") {
+      el.modalBody.innerHTML = `<video controls style="width:100%;max-height:70vh" src="${rawURL}"></video><pre style="margin-top:12px">${escapeHTML(src.summary || "")}</pre>`;
+      return;
+    }
     if (src.kind === "audio") {
       el.modalBody.innerHTML = `<audio controls style="width:100%" src="${rawURL}"></audio><pre style="margin-top:12px">${escapeHTML(src.summary)}</pre>`;
       return;
@@ -277,23 +478,10 @@
     el.modalBody.appendChild(pre);
   }
 
-  async function loadSamples() {
-    el.btnLoadSamples.disabled = true;
-    el.btnEmptySamples.disabled = true;
-    el.btnLoadSamples.textContent = "Indexing samples...";
-    try {
-      const res = await fetch("/api/samples/load", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "failed to load samples");
-      await refreshStatusAndSources();
-      showToast(`Sample workspace ready (${data.loaded} sources)`);
-    } catch (err) {
-      showToast(`Load samples failed: ${err.message}`);
-    } finally {
-      el.btnLoadSamples.disabled = false;
-      el.btnEmptySamples.disabled = false;
-      el.btnLoadSamples.textContent = "Load Sample Workspace";
-    }
+  function openFramePreview(title, frameURL, caption) {
+    el.modalTitle.textContent = title;
+    el.modalBody.innerHTML = `<img src="${frameURL}" alt="${escapeHTML(title)}"><pre style="margin-top:12px">${escapeHTML(caption || "")}</pre>`;
+    el.previewModal.classList.remove("hidden");
   }
 
   async function uploadFiles(files) {
@@ -301,11 +489,12 @@
       const fd = new FormData();
       fd.append("file", file);
       showToast(`Indexing ${file.name}...`);
+      scheduleNextPoll(400);
       try {
         const res = await fetch("/api/sources/upload", { method: "POST", body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "upload failed");
-        await refreshStatusAndSources();
+        await refreshStatusAndSources({ suppressCompleteToast: true });
         showToast(`Indexed ${data.source.name}`);
       } catch (err) {
         showToast(`${file.name}: ${err.message}`);
@@ -354,8 +543,11 @@
 
       let mediaHTML = "";
       const rawURL = `/api/sources/${encodeURIComponent(h.source_id)}/raw`;
+      const frameURL = `/api/chunks/${encodeURIComponent(h.chunk_id)}/frame`;
       if (h.kind === "image") {
         mediaHTML = `<img class="ev-thumb" src="${rawURL}" alt="${escapeHTML(h.source_name)}">`;
+      } else if (h.kind === "video") {
+        mediaHTML = `<img class="ev-thumb" src="${frameURL}" alt="${escapeHTML(h.source_name)} ${escapeHTML(h.heading || "")}">`;
       } else if (h.kind === "audio") {
         mediaHTML = `<audio class="ev-audio" controls src="${rawURL}"></audio>`;
       }
@@ -377,7 +569,11 @@
       const thumb = card.querySelector(".ev-thumb");
       if (thumb) {
         thumb.addEventListener("click", () => {
-          openSourcePreview({ id: h.source_id, name: h.source_name, kind: "image" });
+          if (h.kind === "video") {
+            openFramePreview(`${h.source_name} (${h.heading || "video"})`, frameURL, h.content);
+          } else {
+            openSourcePreview({ id: h.source_id, name: h.source_name, kind: "image" });
+          }
         });
       }
       el.evidenceList.appendChild(card);
@@ -423,7 +619,9 @@
       });
       if (!res.ok) {
         const errObj = await res.json().catch(() => ({ error: res.statusText }));
-        throw new Error(errObj.error || res.statusText);
+        const err = new Error(errObj.error || res.statusText);
+        err.code = errObj.code || "";
+        throw err;
       }
 
       const reader = res.body.getReader();
@@ -477,8 +675,43 @@
     el.chatFeed.scrollTop = el.chatFeed.scrollHeight;
   }
 
+  function appendNoticeMessage(title, body) {
+    el.emptyState.classList.add("hidden");
+    const div = document.createElement("div");
+    div.className = "msg msg-assistant msg-notice";
+    div.innerHTML = `<div class="msg-header"><span>${escapeHTML(title)}</span></div><div class="msg-body">${escapeHTML(body)}</div>`;
+    el.chatFeed.appendChild(div);
+    el.chatFeed.scrollTop = el.chatFeed.scrollHeight;
+  }
+
+  function modelsNotReadyReply() {
+    const m = state.models;
+    if (!m) {
+      return null;
+    }
+    if (m.phase === "error") {
+      return {
+        title: "know-now · Models Unavailable",
+        text: `Local models could not be loaded (${m.error || "unknown error"}). Check the server logs and restart know-now.`,
+      };
+    }
+    if (m.loading || !m.embedder_ready || (state.llmEnabled && !m.llm_ready)) {
+      const detail = m.message ? ` (${m.message})` : "";
+      return {
+        title: "know-now · Models Loading",
+        text: `Models are not available yet${detail}. Please wait until model loading completes, then ask your question again.`,
+      };
+    }
+    return null;
+  }
+
   async function runChat(question) {
     appendUserMessage(question);
+    const notice = modelsNotReadyReply();
+    if (notice) {
+      appendNoticeMessage(notice.title, notice.text);
+      return;
+    }
     const params = getRetrievalParams();
     const thinking = el.chkThinking.checked;
 
@@ -496,6 +729,7 @@
     el.chatFeed.appendChild(msg);
     el.chatFeed.scrollTop = el.chatFeed.scrollHeight;
 
+    const headerSpan = msg.querySelector(".msg-header span");
     const tracesEl = msg.querySelector(".tool-traces");
     const bodyEl = msg.querySelector(".msg-body");
     const telEl = msg.querySelector(".msg-telemetry");
@@ -541,6 +775,14 @@
     } catch (err) {
       if (err.name === "AbortError") {
         bodyEl.innerHTML = renderAnswerHTML(rawText + "\n[stopped]");
+      } else if (err.code === "models_loading" || err.code === "models_failed") {
+        msg.classList.add("msg-notice");
+        if (headerSpan) {
+          headerSpan.textContent = err.code === "models_failed"
+            ? "know-now · Models Unavailable"
+            : "know-now · Models Loading";
+        }
+        bodyEl.textContent = err.message;
       } else {
         bodyEl.textContent = `Error: ${err.message}`;
       }
@@ -549,6 +791,11 @@
 
   async function runCompare(question) {
     appendUserMessage(`[Compare Fast vs. Thinking] ${question}`);
+    const notice = modelsNotReadyReply();
+    if (notice) {
+      appendNoticeMessage(notice.title, notice.text);
+      return;
+    }
     const params = getRetrievalParams();
 
     const grid = document.createElement("div");
@@ -601,7 +848,15 @@
         }
       });
     } catch (err) {
-      showToast(err.name === "AbortError" ? "Comparison stopped" : `Compare failed: ${err.message}`);
+      if (err.code === "models_loading" || err.code === "models_failed") {
+        grid.remove();
+        appendNoticeMessage(
+          err.code === "models_failed" ? "know-now · Models Unavailable" : "know-now · Models Loading",
+          err.message
+        );
+      } else {
+        showToast(err.name === "AbortError" ? "Comparison stopped" : `Compare failed: ${err.message}`);
+      }
     }
   }
 
@@ -613,8 +868,9 @@
   }
 
   async function syncFolders() {
-    el.btnSync.disabled = true;
-    el.btnSync.textContent = "Syncing...";
+    state.syncInFlight = true;
+    renderIndexingStatus(state.indexing);
+    scheduleNextPoll(400);
     try {
       const res = await fetch("/api/sync", { method: "POST" });
       const data = await res.json();
@@ -630,24 +886,31 @@
         unch += r.unchanged || 0;
         prn += r.pruned || 0;
       }
-      await refreshStatusAndSources();
+      await refreshStatusAndSources({ suppressCompleteToast: true });
       showToast(`Sync complete: ${idx} added, ${upd} updated, ${unch} unchanged, ${prn} pruned`);
     } catch (err) {
       showToast(`Sync failed: ${err.message}`);
     } finally {
-      el.btnSync.disabled = false;
-      el.btnSync.textContent = "Sync Folders";
+      state.syncInFlight = false;
+      renderIndexingStatus(state.indexing);
+      scheduleNextPoll();
     }
   }
 
   function bindEvents() {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        clearTimeout(state.pollTimer);
+        state.pollTimer = null;
+      } else {
+        refreshStatusAndSources({ silent: true });
+      }
+    });
     el.btnSync.addEventListener("click", syncFolders);
     el.collectionFilter.addEventListener("change", () => {
       state.selectedCollection = el.collectionFilter.value;
       renderSources();
     });
-    el.btnLoadSamples.addEventListener("click", loadSamples);
-    el.btnEmptySamples.addEventListener("click", loadSamples);
 
     el.dropzone.addEventListener("click", () => el.fileInput.click());
     el.fileInput.addEventListener("change", () => {
@@ -667,31 +930,6 @@
       if (e.dataTransfer && e.dataTransfer.files.length > 0) {
         uploadFiles(e.dataTransfer.files);
       }
-    });
-
-    el.btnNewNote.addEventListener("click", () => el.noteComposer.classList.toggle("hidden"));
-    el.btnCancelNote.addEventListener("click", () => el.noteComposer.classList.add("hidden"));
-    el.btnSaveNote.addEventListener("click", async () => {
-      const content = el.noteContent.value.trim();
-      if (!content) {
-        showToast("Enter note content first");
-        return;
-      }
-      const res = await fetch("/api/sources/note", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: el.noteTitle.value.trim(), content }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast(data.error || "failed to index note");
-        return;
-      }
-      el.noteTitle.value = "";
-      el.noteContent.value = "";
-      el.noteComposer.classList.add("hidden");
-      await refreshStatusAndSources();
-      showToast(`Indexed ${data.source.name}`);
     });
 
     el.btnSelectAll.addEventListener("click", () => {

@@ -12,7 +12,9 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +24,7 @@ import (
 	"github.com/vladimirvivien/edge-ai-examples/llm/know-now/internal/store"
 )
 
-const maxUploadBytes = 25 << 20 // 25 MiB cap per uploaded source file
+const maxUploadBytes = 100 << 20 // 100 MiB cap per uploaded source file
 
 //go:embed web/*
 var embeddedWeb embed.FS
@@ -72,11 +74,10 @@ func NewWithOptions(svc *kb.Service, opts Options) (*Server, error) {
 	apiMux.HandleFunc("GET /api/collections", s.handleListCollections)
 	apiMux.HandleFunc("GET /api/sources", s.handleListSources)
 	apiMux.HandleFunc("POST /api/sources/upload", s.handleUpload)
-	apiMux.HandleFunc("POST /api/sources/note", s.handleCreateNote)
 	apiMux.HandleFunc("POST /api/sources/upsert", s.handleUpsertSource)
 	apiMux.HandleFunc("DELETE /api/sources/{id}", s.handleDeleteSource)
 	apiMux.HandleFunc("GET /api/sources/{id}/raw", s.handleGetSourceRaw)
-	apiMux.HandleFunc("POST /api/samples/load", s.handleLoadSamples)
+	apiMux.HandleFunc("GET /api/chunks/{id}/frame", s.handleGetChunkFrame)
 	apiMux.HandleFunc("POST /api/sync", s.handleSync)
 	apiMux.HandleFunc("POST /api/search", s.handleSearch)
 	apiMux.HandleFunc("POST /api/chat", s.handleChat)
@@ -204,34 +205,6 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"source": summary})
 }
 
-func (s *Server) handleCreateNote(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name       string `json:"name"`
-		Content    string `json:"content"`
-		Collection string `json:"collection,omitempty"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = "note.md"
-	}
-	if !strings.Contains(name, ".") {
-		name += ".md"
-	}
-	summary, err := s.svc.IngestUploaded(r.Context(), name, []byte(req.Content), kb.IngestMeta{
-		Origin:     "upload",
-		Collection: strings.TrimSpace(req.Collection),
-	})
-	if err != nil {
-		writeServiceError(w, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"source": summary})
-}
-
 func (s *Server) handleUpsertSource(w http.ResponseWriter, r *http.Request) {
 	var req kb.UpsertRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -262,7 +235,7 @@ func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetSourceRaw(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	mime, name, data, err := s.svc.GetSourceRaw(r.Context(), id)
+	src, err := s.svc.GetSource(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSONError(w, http.StatusNotFound, "source not found")
 		return
@@ -271,29 +244,49 @@ func (s *Server) handleGetSourceRaw(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, http.StatusInternalServerError, err)
 		return
 	}
+	if strings.TrimSpace(src.SourcePath) == "" {
+		writeJSONError(w, http.StatusNotFound, "source file missing on disk")
+		return
+	}
+	info, statErr := os.Stat(src.SourcePath)
+	if statErr != nil || info.IsDir() {
+		writeJSONError(w, http.StatusNotFound, "source file missing on disk")
+		return
+	}
+
+	mime := src.MIME
 	if mime == "" {
 		mime = "application/octet-stream"
 	}
-	safeName := strings.NewReplacer(`"`, "", "\r", "", "\n", "").Replace(filepath.Base(name))
+	safeName := strings.NewReplacer(`"`, "", "\r", "", "\n", "").Replace(filepath.Base(src.Name))
 	w.Header().Set("Content-Type", mime)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, safeName))
-	_, _ = w.Write(data)
+	http.ServeFile(w, r, src.SourcePath)
 }
 
-func (s *Server) handleLoadSamples(w http.ResponseWriter, r *http.Request) {
-	loaded, err := s.svc.LoadSamples(r.Context())
+func (s *Server) handleGetChunkFrame(w http.ResponseWriter, r *http.Request) {
+	chunkID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || chunkID <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid chunk id")
+		return
+	}
+	mime, data, err := s.svc.GetChunkFirstFrame(r.Context(), chunkID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "chunk frame not found")
+		return
+	}
 	if err != nil {
 		writeServiceError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if loaded == nil {
-		loaded = []store.SourceSummary{}
+	if mime == "" {
+		mime = "image/jpeg"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"sources": loaded,
-		"loaded":  len(loaded),
-	})
+	w.Header().Set("Content-Type", mime)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
@@ -326,8 +319,8 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
-	if !s.svc.HasLLM() {
-		writeServiceError(w, http.StatusServiceUnavailable, kb.ErrLLMDisabled)
+	if err := s.svc.CheckChatReady(); err != nil {
+		writeServiceError(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	var req kb.AskRequest
@@ -353,8 +346,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
-	if !s.svc.HasLLM() {
-		writeServiceError(w, http.StatusServiceUnavailable, kb.ErrLLMDisabled)
+	if err := s.svc.CheckChatReady(); err != nil {
+		writeServiceError(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	var req kb.AskRequest
@@ -418,24 +411,55 @@ func (w *statusWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+func isQuietPollRequest(r *http.Request, status int) bool {
+	if r.Method != http.MethodGet || status >= http.StatusBadRequest {
+		return false
+	}
+	switch r.URL.Path {
+	case "/api/status", "/api/sources", "/healthz", "/readyz":
+		return true
+	default:
+		return false
+	}
+}
+
 func withLoggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
-		logger.InfoContext(r.Context(), "http request",
+		attrs := []any{
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", sw.status,
 			"duration_ms", time.Since(started).Milliseconds(),
-		)
+		}
+		if isQuietPollRequest(r, sw.status) {
+			logger.DebugContext(r.Context(), "http request", attrs...)
+			return
+		}
+		logger.InfoContext(r.Context(), "http request", attrs...)
 	})
 }
 
 func writeServiceError(w http.ResponseWriter, fallbackCode int, err error) {
 	switch {
+	case errors.Is(err, kb.ErrModelsLoading):
+		w.Header().Set("Retry-After", "2")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": err.Error(),
+			"code":  "models_loading",
+		})
+	case errors.Is(err, kb.ErrModelsFailed):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": err.Error(),
+			"code":  "models_failed",
+		})
 	case errors.Is(err, kb.ErrLLMDisabled):
-		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": err.Error(),
+			"code":  "llm_disabled",
+		})
 	case errors.Is(err, engine.ErrBusy):
 		w.Header().Set("Retry-After", "2")
 		writeJSONError(w, http.StatusTooManyRequests, err.Error())

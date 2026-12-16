@@ -101,12 +101,13 @@ func TestStoreCRUDAndHybridSearch(t *testing.T) {
 	}
 
 	_, err = st.UpsertSource(ctx, SourceInput{
-		ID:       "img-arch",
-		Name:     "arch.png",
-		Kind:     "image",
-		MIME:     "image/png",
-		RawBytes: []byte{0x89, 'P', 'N', 'G'},
-		Summary:  "Pipeline diagram",
+		ID:         "img-arch",
+		Name:       "arch.png",
+		Kind:       "image",
+		MIME:       "image/png",
+		SizeBytes:  4,
+		SourcePath: filepath.Join(t.TempDir(), "arch.png"),
+		Summary:    "Pipeline diagram",
 		Chunks: []ChunkInput{
 			{
 				Index:     0,
@@ -125,10 +126,13 @@ func TestStoreCRUDAndHybridSearch(t *testing.T) {
 		t.Fatalf("unexpected stats: %+v err=%v", stats, err)
 	}
 
-	// Verify raw retrieval.
-	mime, name, data, err := st.GetSourceRaw(ctx, "img-arch")
-	if err != nil || mime != "image/png" || name != "arch.png" || len(data) != 4 {
-		t.Fatalf("GetSourceRaw mismatch: mime=%q name=%q len=%d err=%v", mime, name, len(data), err)
+	// Verify metadata + source_path retrieval.
+	srcImg, err := st.GetSource(ctx, "img-arch")
+	if err != nil || srcImg.MIME != "image/png" || srcImg.Name != "arch.png" || srcImg.SizeBytes != 4 || srcImg.SourcePath == "" {
+		t.Fatalf("GetSource mismatch: %+v err=%v", srcImg, err)
+	}
+	if _, missErr := st.GetSource(ctx, "does-not-exist"); !errors.Is(missErr, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing GetSource, got %v", missErr)
 	}
 
 	// Lexical-only search (Alpha=0).
@@ -280,6 +284,66 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(content, heading, content='chunks', c
 	items, err := st.ListSources(context.Background())
 	if err != nil || len(items) != 1 || items[0].Collection != "default" || items[0].Origin != "upload" {
 		t.Fatalf("migrated sources unexpected: %+v err=%v", items, err)
+	}
+}
+
+func TestChunkFramesAndCascadeDelete(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	poster := []byte{0xff, 0xd8, 0xff, 0xe0, 0x01}
+	frame2 := []byte{0xff, 0xd8, 0xff, 0xe0, 0x02}
+	src, err := st.UpsertSource(ctx, SourceInput{
+		ID:         "vid-demo",
+		Name:       "demo.mp4",
+		Kind:       "video",
+		MIME:       "video/mp4",
+		Origin:     "file",
+		SourcePath: filepath.Join(t.TempDir(), "demo.mp4"),
+		SizeBytes:  1234567,
+		Summary:    "Video segment 00:00-00:30 (demo.mp4)",
+		Chunks: []ChunkInput{
+			{
+				Index:     0,
+				Heading:   "00:00-00:30",
+				Content:   "Video segment 00:00-00:30 (demo.mp4): fan test ok.",
+				Embedding: []float32{0.9, 0.1, 0, 0},
+				Frames: []FrameInput{
+					{Index: 0, MIME: "image/jpeg", Data: poster},
+					{Index: 1, MIME: "image/jpeg", Data: frame2},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertSource video: %v", err)
+	}
+	if src.SizeBytes != 1234567 || src.ChunkCount != 1 {
+		t.Fatalf("unexpected SizeBytes/ChunkCount: %+v", src)
+	}
+
+	_, hits, err := st.GetSourceChunks(ctx, "vid-demo")
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("GetSourceChunks: hits=%+v err=%v", hits, err)
+	}
+	chunkID := hits[0].ChunkID
+
+	frames, err := st.GetChunkFrames(ctx, chunkID)
+	if err != nil || len(frames) != 2 || len(frames[1].Data) != len(frame2) {
+		t.Fatalf("GetChunkFrames mismatch: frames=%d err=%v", len(frames), err)
+	}
+
+	mime, firstData, err := st.GetChunkFirstFrame(ctx, chunkID)
+	if err != nil || mime != "image/jpeg" || len(firstData) != len(poster) {
+		t.Fatalf("GetChunkFirstFrame mismatch: mime=%q len=%d err=%v", mime, len(firstData), err)
+	}
+
+	if delErr := st.DeleteSource(ctx, "vid-demo"); delErr != nil {
+		t.Fatalf("DeleteSource: %v", delErr)
+	}
+	if _, _, missErr := st.GetChunkFirstFrame(ctx, chunkID); !errors.Is(missErr, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after cascade delete, got %v", missErr)
 	}
 }
 

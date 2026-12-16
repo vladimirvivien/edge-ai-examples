@@ -24,24 +24,32 @@ const rrfK = 60.0
 // ErrNotFound reports a missing source or chunk record.
 var ErrNotFound = errors.New("store: not found")
 
-// Store wraps a SQLite database storing sources, chunks, embeddings, and FTS5 index rows.
+// Store wraps a SQLite database storing source pointers, chunks, embeddings, and FTS5 index rows.
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	dbPath string
 }
 
-// SourceInput describes a document, image, or audio source to store atomically.
+// SourceInput describes a document, image, audio, or video source to store atomically.
 type SourceInput struct {
 	ID          string
 	Name        string
-	Kind        string // "text", "image", or "audio"
+	Kind        string // "text", "image", "audio", or "video"
 	MIME        string
-	RawBytes    []byte
+	SizeBytes   int64
 	Summary     string
-	Origin      string // "upload", "file", "api", "sample"
+	Origin      string // "upload", "file", "api"
 	SourcePath  string
 	ContentHash string
 	Collection  string
 	Chunks      []ChunkInput
+}
+
+// FrameInput carries a compact keyframe extracted for a video chunk.
+type FrameInput struct {
+	Index int
+	MIME  string
+	Data  []byte
 }
 
 // ChunkInput pairs a passage with its normalized embedding vector.
@@ -50,6 +58,7 @@ type ChunkInput struct {
 	Heading   string
 	Content   string
 	Embedding []float32
+	Frames    []FrameInput
 }
 
 // SourceSummary describes an indexed source returned for workspace listings.
@@ -135,7 +144,15 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: migrate: %w", migErr)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, dbPath: dbPath}, nil
+}
+
+// Path returns the database path or DSN passed to Open.
+func (s *Store) Path() string {
+	if s == nil {
+		return ""
+	}
+	return s.dbPath
 }
 
 func buildDSN(dbPath string) string {
@@ -157,7 +174,6 @@ CREATE TABLE IF NOT EXISTS sources (
 	kind         TEXT NOT NULL,
 	mime         TEXT NOT NULL,
 	size_bytes   INTEGER NOT NULL,
-	raw_bytes    BLOB,
 	summary      TEXT NOT NULL,
 	origin       TEXT NOT NULL DEFAULT 'upload',
 	source_path  TEXT NOT NULL DEFAULT '',
@@ -178,6 +194,14 @@ CREATE TABLE IF NOT EXISTS chunks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source_id, chunk_index);
+
+CREATE TABLE IF NOT EXISTS chunk_frames (
+	chunk_id    INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+	frame_index INTEGER NOT NULL,
+	mime        TEXT NOT NULL,
+	data        BLOB NOT NULL,
+	PRIMARY KEY (chunk_id, frame_index)
+);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
 	content,
@@ -277,7 +301,7 @@ func (s *Store) UpsertSource(ctx context.Context, in SourceInput) (SourceSummary
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	sizeBytes := int64(len(in.RawBytes))
+	sizeBytes := max(in.SizeBytes, 0)
 	origin := strings.TrimSpace(in.Origin)
 	if origin == "" {
 		origin = "upload"
@@ -309,10 +333,10 @@ func (s *Store) UpsertSource(ctx context.Context, in SourceInput) (SourceSummary
 
 	if _, insErr := tx.ExecContext(ctx, `
 		INSERT INTO sources(
-			id, name, kind, mime, size_bytes, raw_bytes, summary,
+			id, name, kind, mime, size_bytes, summary,
 			origin, source_path, content_hash, collection, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		in.ID, in.Name, in.Kind, in.MIME, sizeBytes, in.RawBytes, in.Summary,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.ID, in.Name, in.Kind, in.MIME, sizeBytes, in.Summary,
 		origin, sourcePath, in.ContentHash, collection, createdAt, now,
 	); insErr != nil {
 		return SourceSummary{}, fmt.Errorf("store: UpsertSource insert source: %w", insErr)
@@ -326,12 +350,37 @@ func (s *Store) UpsertSource(ctx context.Context, in SourceInput) (SourceSummary
 	}
 	defer func() { _ = stmt.Close() }()
 
+	frameStmt, frameStmtErr := tx.PrepareContext(ctx, `
+		INSERT INTO chunk_frames(chunk_id, frame_index, mime, data)
+		VALUES (?, ?, ?, ?)`)
+	if frameStmtErr != nil {
+		return SourceSummary{}, fmt.Errorf("store: UpsertSource prepare frame: %w", frameStmtErr)
+	}
+	defer func() { _ = frameStmt.Close() }()
+
 	for _, ch := range in.Chunks {
 		blob := EncodeFloat32s(ch.Embedding)
-		if _, chErr := stmt.ExecContext(ctx,
+		res, chErr := stmt.ExecContext(ctx,
 			in.ID, ch.Index, ch.Heading, ch.Content, blob, len(ch.Embedding),
-		); chErr != nil {
+		)
+		if chErr != nil {
 			return SourceSummary{}, fmt.Errorf("store: UpsertSource insert chunk %d: %w", ch.Index, chErr)
+		}
+		if len(ch.Frames) == 0 {
+			continue
+		}
+		chunkID, idErr := res.LastInsertId()
+		if idErr != nil {
+			return SourceSummary{}, fmt.Errorf("store: UpsertSource chunk %d id: %w", ch.Index, idErr)
+		}
+		for _, f := range ch.Frames {
+			mime := f.MIME
+			if mime == "" {
+				mime = "image/jpeg"
+			}
+			if _, fErr := frameStmt.ExecContext(ctx, chunkID, f.Index, mime, f.Data); fErr != nil {
+				return SourceSummary{}, fmt.Errorf("store: UpsertSource insert chunk %d frame %d: %w", ch.Index, f.Index, fErr)
+			}
 		}
 	}
 
@@ -480,18 +529,60 @@ func (s *Store) querySources(ctx context.Context, whereSQL string, args []any, o
 	return out, nil
 }
 
-// GetSourceRaw returns the stored raw payload, filename, and MIME type for id.
-func (s *Store) GetSourceRaw(ctx context.Context, id string) (mime, name string, data []byte, err error) {
-	err = s.db.QueryRowContext(ctx,
-		`SELECT mime, name, raw_bytes FROM sources WHERE id = ?`, id,
-	).Scan(&mime, &name, &data)
+// GetSource returns the indexed metadata and on-disk SourcePath for id, or ErrNotFound.
+func (s *Store) GetSource(ctx context.Context, id string) (SourceSummary, error) {
+	items, err := s.querySources(ctx, `WHERE s.id = ?`, []any{id}, `LIMIT 1`)
+	if err != nil {
+		return SourceSummary{}, err
+	}
+	if len(items) == 0 {
+		return SourceSummary{}, ErrNotFound
+	}
+	return items[0], nil
+}
+
+// GetChunkFrames returns all stored keyframes for chunkID ordered by frame_index.
+func (s *Store) GetChunkFrames(ctx context.Context, chunkID int64) ([]FrameInput, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT frame_index, mime, data
+		FROM chunk_frames
+		WHERE chunk_id = ?
+		ORDER BY frame_index ASC`, chunkID)
+	if err != nil {
+		return nil, fmt.Errorf("store: GetChunkFrames %d: %w", chunkID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var frames []FrameInput
+	for rows.Next() {
+		var f FrameInput
+		if scanErr := rows.Scan(&f.Index, &f.MIME, &f.Data); scanErr != nil {
+			return nil, fmt.Errorf("store: GetChunkFrames scan: %w", scanErr)
+		}
+		frames = append(frames, f)
+	}
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, fmt.Errorf("store: GetChunkFrames rows: %w", rowErr)
+	}
+	return frames, nil
+}
+
+// GetChunkFirstFrame returns the first keyframe stored for chunkID or ErrNotFound.
+func (s *Store) GetChunkFirstFrame(ctx context.Context, chunkID int64) (mime string, data []byte, err error) {
+	err = s.db.QueryRowContext(ctx, `
+		SELECT mime, data
+		FROM chunk_frames
+		WHERE chunk_id = ?
+		ORDER BY frame_index ASC
+		LIMIT 1`, chunkID,
+	).Scan(&mime, &data)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", nil, ErrNotFound
+		return "", nil, ErrNotFound
 	}
 	if err != nil {
-		return "", "", nil, fmt.Errorf("store: GetSourceRaw %q: %w", id, err)
+		return "", nil, fmt.Errorf("store: GetChunkFirstFrame %d: %w", chunkID, err)
 	}
-	return mime, name, data, nil
+	return mime, data, nil
 }
 
 // GetSourceChunks returns the metadata and all stored chunks for a source ID.

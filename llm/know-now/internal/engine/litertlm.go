@@ -204,8 +204,17 @@ func (e *LiteRTEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]fl
 
 // EmbedImage embeds encoded image bytes into the shared multimodal vector space.
 func (e *LiteRTEmbedder) EmbedImage(ctx context.Context, data []byte, mime string) ([]float32, error) {
+	return e.EmbedImages(ctx, []ImageInput{{MIME: mime, Data: data}})
+}
+
+// EmbedImages embeds one or more encoded images (such as sampled video keyframes)
+// into a single vector in the shared multimodal space.
+func (e *LiteRTEmbedder) EmbedImages(ctx context.Context, imgs []ImageInput) ([]float32, error) {
 	if !hasModality(e.summary.Modalities, "Vision") {
 		return nil, fmt.Errorf("embedding model %s does not support vision inputs", e.summary.Name)
+	}
+	if len(imgs) == 0 {
+		return nil, fmt.Errorf("engine: EmbedImages requires at least one image")
 	}
 	release, err := e.acquire(ctx)
 	if err != nil {
@@ -213,8 +222,15 @@ func (e *LiteRTEmbedder) EmbedImage(ctx context.Context, data []byte, mime strin
 	}
 	defer release()
 
-	part := litertlm.ImageWithMIME(data, mime)
-	return e.client.EmbedMulti(ctx, []litertlm.Part{part},
+	parts := make([]litertlm.Part, 0, len(imgs))
+	for _, img := range imgs {
+		mime := img.MIME
+		if mime == "" {
+			mime = "image/jpeg"
+		}
+		parts = append(parts, litertlm.ImageWithMIME(img.Data, mime))
+	}
+	return e.client.EmbedMulti(ctx, parts,
 		litertlm.WithNormalize(true),
 	)
 }

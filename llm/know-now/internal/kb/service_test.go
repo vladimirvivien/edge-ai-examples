@@ -2,6 +2,9 @@ package kb
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -38,6 +41,13 @@ func (f *fakeEmbedder) EmbedBatch(_ context.Context, texts []string) ([][]float3
 
 func (f *fakeEmbedder) EmbedImage(_ context.Context, data []byte, _ string) ([]float32, error) {
 	return []float32{0.1, 0.2, 0.9, float32(len(data)%7) * 0.01}, nil
+}
+
+func (f *fakeEmbedder) EmbedImages(_ context.Context, imgs []engine.ImageInput) ([]float32, error) {
+	if len(imgs) == 0 {
+		return nil, fmt.Errorf("fakeEmbedder: empty images")
+	}
+	return []float32{0.1, 0.2, 0.9, float32(len(imgs)%7) * 0.01}, nil
 }
 
 func deterministicVec(text string) []float32 {
@@ -144,35 +154,51 @@ func newTestService(t *testing.T) (*Service, *fakeGenerator) {
 	return NewService(st, &fakeEmbedder{}, gen), gen
 }
 
-func TestLoadSamplesAndMultimodalAsk(t *testing.T) {
+func TestMultimodalIngestAndAsk(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	svc, gen := newTestService(t)
 
-	loaded, err := svc.LoadSamples(ctx)
+	workspace := t.TempDir()
+	docPath := filepath.Join(workspace, "thermal-runbook.md")
+	postPath := filepath.Join(workspace, "postmortem.md")
+	diagPath := filepath.Join(workspace, "architecture.png")
+	if err := os.WriteFile(docPath, []byte("# Thermal Envelope\n\nThermal throttling triggers at 85C junction temperature."), 0o600); err != nil {
+		t.Fatalf("WriteFile doc: %v", err)
+	}
+	if err := os.WriteFile(postPath, []byte("# September Outage\n\nPeak junction reached 92C cutoff."), 0o600); err != nil {
+		t.Fatalf("WriteFile postmortem: %v", err)
+	}
+	if err := os.WriteFile(diagPath, []byte("\x89PNGFAKEARCHITECTURE"), 0o600); err != nil {
+		t.Fatalf("WriteFile diagram: %v", err)
+	}
+
+	rep, err := svc.SyncDir(ctx, SyncSourceSpec{Path: workspace, Collection: "ops"})
 	if err != nil {
-		t.Fatalf("LoadSamples: %v", err)
+		t.Fatalf("SyncDir: %v", err)
 	}
-	if len(loaded) != 6 {
-		t.Fatalf("expected 6 sample sources, got %d", len(loaded))
-	}
-
-	// Second call is idempotent.
-	loaded2, err := svc.LoadSamples(ctx)
-	if err != nil || len(loaded2) != 6 {
-		t.Fatalf("idempotent LoadSamples failed: len=%d err=%v", len(loaded2), err)
+	if rep.Indexed != 3 {
+		t.Fatalf("expected 3 synced sources, got %+v", rep)
 	}
 
-	// Audio ingest transcribes and indexes transcript.
+	// Indexing existing -dir files must NOT duplicate them into <db>.files/.
+	if _, statErr := os.Stat(svc.FilesDir()); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no managed files dir for -dir-only sync, got err=%v", statErr)
+	}
+
+	// Uploaded audio persists to <db>.files/ and transcribes via Gemma 4.
 	audSrc, err := svc.IngestAudio(ctx, "", "memo.wav", "audio/wav", []byte("RIFFFAKEWAVE"))
-	if err != nil || audSrc.Kind != "audio" || audSrc.ChunkCount == 0 {
+	if err != nil || audSrc.Kind != "audio" || audSrc.ChunkCount == 0 || audSrc.SourcePath == "" {
 		t.Fatalf("IngestAudio unexpected: %+v err=%v", audSrc, err)
 	}
+	if _, statErr := os.Stat(audSrc.SourcePath); statErr != nil {
+		t.Fatalf("expected managed audio file on disk at %q: %v", audSrc.SourcePath, statErr)
+	}
 
-	// Hybrid Ask should match text + architecture diagram image.
+	// Hybrid Ask reads matched PNG diagram directly from source_path on disk.
 	var events []engine.StreamEvent
 	res, err := svc.AskStream(ctx, AskRequest{
-		Question: "Explain the Kestrel architecture diagram and thermal threshold",
+		Question: "Explain the architecture diagram and thermal throttling threshold",
 		Mode:     "hybrid",
 		TopK:     6,
 	}, func(ev engine.StreamEvent) {
@@ -192,7 +218,7 @@ func TestLoadSamplesAndMultimodalAsk(t *testing.T) {
 		}
 	}
 	if !hasDiagram {
-		t.Fatalf("expected hybrid prompt to attach matched diagram PNG")
+		t.Fatalf("expected hybrid prompt to attach matched diagram PNG from source_path")
 	}
 
 	// Agentic Ask runs tools and populates evidence.
@@ -221,5 +247,118 @@ func TestLoadSamplesAndMultimodalAsk(t *testing.T) {
 	}
 	if len(lanes) != 2 || lanes[0] != "fast" || lanes[1] != "thinking" {
 		t.Fatalf("unexpected compare done lanes: %v", lanes)
+	}
+
+	// Deleting an uploaded source removes its managed copy; deleting a -dir source leaves the user file intact.
+	if delErr := svc.DeleteSource(ctx, audSrc.ID); delErr != nil {
+		t.Fatalf("DeleteSource upload: %v", delErr)
+	}
+	if _, statErr := os.Stat(audSrc.SourcePath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected managed upload file deleted, got err=%v", statErr)
+	}
+	docSrc, err := svc.store.GetSourceByPath(ctx, docPath)
+	if err != nil {
+		t.Fatalf("GetSourceByPath doc: %v", err)
+	}
+	if delErr := svc.DeleteSource(ctx, docSrc.ID); delErr != nil {
+		t.Fatalf("DeleteSource dir file: %v", delErr)
+	}
+	if _, statErr := os.Stat(docPath); statErr != nil {
+		t.Fatalf("expected -dir file preserved on disk after DeleteSource: %v", statErr)
+	}
+}
+
+func TestPendingModelsLifecycle(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "pending.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("store.Close: %v", closeErr)
+		}
+	})
+
+	svc := NewService(st, nil, nil, WithPendingModels(true))
+
+	st0, err := svc.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status initial: %v", err)
+	}
+	if !st0.LLMEnabled || !st0.Models.Loading || st0.Models.EmbedderReady || st0.Models.LLMReady ||
+		st0.Embedder.Name != "loading" || st0.LLM.Name != "loading" {
+		t.Fatalf("unexpected pending Status: %+v", st0)
+	}
+
+	if checkErr := svc.CheckChatReady(); !errors.Is(checkErr, ErrModelsLoading) {
+		t.Fatalf("expected ErrModelsLoading from CheckChatReady, got %v", checkErr)
+	}
+	if _, askErr := svc.AskStream(ctx, AskRequest{Question: "thermal?"}, nil); !errors.Is(askErr, ErrModelsLoading) {
+		t.Fatalf("expected ErrModelsLoading from AskStream, got %v", askErr)
+	}
+	if cmpErr := svc.CompareStream(ctx, AskRequest{Question: "thermal?"}, nil); !errors.Is(cmpErr, ErrModelsLoading) {
+		t.Fatalf("expected ErrModelsLoading from CompareStream, got %v", cmpErr)
+	}
+	if _, searchErr := svc.Search(ctx, SearchRequest{Query: "thermal"}); !errors.Is(searchErr, ErrModelsLoading) {
+		t.Fatalf("expected ErrModelsLoading from vector Search, got %v", searchErr)
+	}
+	if _, ingErr := svc.IngestText(ctx, "", "note.md", "text/markdown", "# Note\n\nThermal test."); !errors.Is(ingErr, ErrModelsLoading) {
+		t.Fatalf("expected ErrModelsLoading from IngestText, got %v", ingErr)
+	}
+	if _, syncErr := svc.SyncDir(ctx, SyncSourceSpec{Path: t.TempDir()}); !errors.Is(syncErr, ErrModelsLoading) {
+		t.Fatalf("expected ErrModelsLoading from SyncDir, got %v", syncErr)
+	}
+
+	// Pure lexical search (alpha=0) still works while models load.
+	alphaZero := 0.0
+	if _, lexErr := svc.Search(ctx, SearchRequest{Query: "thermal", Alpha: &alphaZero}); lexErr != nil {
+		t.Fatalf("expected alpha=0 lexical search to succeed while models load, got %v", lexErr)
+	}
+
+	// Load embedder first: ingestion works while CheckChatReady still waits on LLM.
+	svc.SetModelStatus("loading_embedder", "Loading EmbeddingGemma 2...")
+	svc.SetEmbedder(&fakeEmbedder{})
+	if _, ingErr := svc.IngestText(ctx, "", "runbook.md", "text/markdown", "# Runbook\n\nThermal throttling starts at 85C."); ingErr != nil {
+		t.Fatalf("IngestText after embedder loaded: %v", ingErr)
+	}
+	if checkErr := svc.CheckChatReady(); !errors.Is(checkErr, ErrModelsLoading) {
+		t.Fatalf("expected ErrModelsLoading while only embedder ready, got %v", checkErr)
+	}
+
+	// Load generative model and mark ready.
+	svc.SetModelStatus("loading_llm", "Loading Gemma 4...")
+	svc.SetGenerator(&fakeGenerator{})
+	svc.SetModelsReady()
+
+	stReady, err := svc.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status ready: %v", err)
+	}
+	if stReady.Models.Loading || stReady.Models.Phase != "ready" || !stReady.Models.EmbedderReady || !stReady.Models.LLMReady {
+		t.Fatalf("unexpected ready Status: %+v", stReady)
+	}
+	if checkErr := svc.CheckChatReady(); checkErr != nil {
+		t.Fatalf("CheckChatReady after models ready: %v", checkErr)
+	}
+	res, err := svc.AskStream(ctx, AskRequest{Question: "When does thermal throttling start?"}, nil)
+	if err != nil || len(res.Hits) == 0 {
+		t.Fatalf("AskStream after models ready: res=%+v err=%v", res, err)
+	}
+
+	// Verify model setup failure surface.
+	svcErr := NewService(st, nil, nil, WithPendingModels(true))
+	svcErr.SetModelsError(errors.New("download timeout"))
+	stFail, err := svcErr.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status error: %v", err)
+	}
+	if stFail.Models.Loading || stFail.Models.Phase != "error" || stFail.Embedder.Name != "unavailable" || stFail.LLM.Name != "unavailable" {
+		t.Fatalf("unexpected failed Status: %+v", stFail)
+	}
+	if checkErr := svcErr.CheckChatReady(); !errors.Is(checkErr, ErrModelsFailed) {
+		t.Fatalf("expected ErrModelsFailed from CheckChatReady, got %v", checkErr)
 	}
 }

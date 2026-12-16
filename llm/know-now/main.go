@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -66,7 +67,6 @@ type cliOverrides struct {
 	cacheDir       string
 	logLevel       string
 	logFormat      string
-	loadSamples    bool
 	headless       bool
 	noLLM          bool
 	apiKey         string
@@ -194,7 +194,6 @@ func parseSubcommand(subcmd string, args []string) (config.Config, cliOverrides,
 		fs.Var(&ov.dirs, "dir", "directory or [collection=]path to index or sync (repeatable)")
 		fs.IntVar(&ov.maxDepth, "max-depth", defaults.MaxDepth, "max subdirectory recursion depth (0 = root files only, -1 = unlimited)")
 		fs.BoolVar(&ov.prune, "prune", false, "remove indexed file entries whose source files were deleted")
-		fs.BoolVar(&ov.loadSamples, "load-samples", false, "preload bundled Kestrel-X4 docs and diagrams")
 	}
 	if subcmd == "serve" {
 		fs.StringVar(&ov.addr, "addr", defaults.Addr, "HTTP listen address")
@@ -290,9 +289,6 @@ func applyVisitedFlags(cfg *config.Config, ov *cliOverrides, visited map[string]
 	}
 	if visited["log-format"] {
 		cfg.LogFormat = ov.logFormat
-	}
-	if visited["load-samples"] {
-		cfg.LoadSamples = ov.loadSamples
 	}
 	if visited["headless"] {
 		cfg.Headless = ov.headless
@@ -413,17 +409,22 @@ func runServe(ctx context.Context, cfg config.Config) error {
 	syncSpecs := buildSyncSpecs(cfg)
 	needLLM := !cfg.NoLLM
 
-	st, embedder, generator, err := openStack(ctx, cfg, needLLM, logger)
+	logger.Info("Loading SQLite store", "detail", cfg.DBPath)
+	st, err := store.Open(cfg.DBPath)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	defer func() { _ = embedder.Close() }()
-	if generator != nil {
-		defer func() { _ = generator.Close() }()
-	}
 
-	svc := newKBService(st, embedder, generator, cfg, syncSpecs)
+	svc := newKBService(st, nil, nil, cfg, syncSpecs, kb.WithPendingModels(needLLM))
+	defer func() { _ = svc.CloseModels() }()
+
+	syncCtx, cancelSync := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	defer func() {
+		cancelSync()
+		bgWG.Wait()
+	}()
 
 	reqTimeout, err := cfg.RequestTimeoutDuration()
 	if err != nil {
@@ -468,49 +469,62 @@ func runServe(ctx context.Context, cfg config.Config) error {
 		errCh <- nil
 	}()
 
-	if cfg.LoadSamples {
-		loaded, sampleErr := svc.LoadSamples(ctx)
-		if sampleErr != nil {
-			_ = httpSrv.Close()
-			return fmt.Errorf("preload sample workspace: %w", sampleErr)
-		}
-		logger.Info("sample workspace ready", "sources", len(loaded))
-	}
-	if len(syncSpecs) > 0 {
-		reports, syncErr := svc.SyncAll(ctx)
-		if syncErr != nil {
-			_ = httpSrv.Close()
-			return fmt.Errorf("initial directory sync: %w", syncErr)
-		}
-		for _, rep := range reports {
-			logger.Info("initial sync", "path", rep.Path, "collection", rep.Collection,
-				"indexed", rep.Indexed, "updated", rep.Updated, "unchanged", rep.Unchanged, "pruned", rep.Pruned)
-		}
-	}
-	ready.Store(true)
-
-	if syncEvery > 0 && len(syncSpecs) > 0 {
-		go func() {
-			ticker := time.NewTicker(syncEvery)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					reports, syncErr := svc.SyncAll(ctx)
-					if syncErr != nil {
-						logger.Warn("periodic sync failed", "error", syncErr)
-						continue
-					}
-					for _, rep := range reports {
-						logger.Info("periodic sync", "path", rep.Path, "collection", rep.Collection,
-							"indexed", rep.Indexed, "updated", rep.Updated, "unchanged", rep.Unchanged, "pruned", rep.Pruned)
-					}
-				}
+	bgWG.Go(func() {
+		if provErr := provisionModels(syncCtx, cfg, needLLM, svc, logger); provErr != nil {
+			if errors.Is(provErr, context.Canceled) {
+				return
 			}
-		}()
-	}
+			svc.SetModelsError(provErr)
+			logger.Error("model provisioning failed", "error", provErr)
+			return
+		}
+
+		if len(syncSpecs) == 0 {
+			ready.Store(true)
+			return
+		}
+
+		logger.Info("background directory sync started", "sources", len(syncSpecs))
+		reports, syncErr := svc.SyncAll(syncCtx)
+		if syncErr != nil {
+			if errors.Is(syncErr, context.Canceled) {
+				return
+			}
+			logger.Warn("initial directory sync failed", "error", syncErr)
+		} else {
+			for _, rep := range reports {
+				logger.Info("initial sync", "path", rep.Path, "collection", rep.Collection,
+					"indexed", rep.Indexed, "updated", rep.Updated, "unchanged", rep.Unchanged, "pruned", rep.Pruned)
+			}
+			ready.Store(true)
+		}
+
+		if syncEvery <= 0 {
+			return
+		}
+		ticker := time.NewTicker(syncEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-syncCtx.Done():
+				return
+			case <-ticker.C:
+				periodicReports, periodicErr := svc.SyncAll(syncCtx)
+				if periodicErr != nil {
+					if errors.Is(periodicErr, context.Canceled) {
+						return
+					}
+					logger.Warn("periodic sync failed", "error", periodicErr)
+					continue
+				}
+				for _, rep := range periodicReports {
+					logger.Info("periodic sync", "path", rep.Path, "collection", rep.Collection,
+						"indexed", rep.Indexed, "updated", rep.Updated, "unchanged", rep.Unchanged, "pruned", rep.Pruned)
+				}
+				ready.Store(true)
+			}
+		}
+	})
 
 	select {
 	case <-ctx.Done():
@@ -525,11 +539,11 @@ func runServe(ctx context.Context, cfg config.Config) error {
 
 func runIndex(ctx context.Context, cfg config.Config, jsonOut bool) error {
 	syncSpecs := buildSyncSpecs(cfg)
-	if len(syncSpecs) == 0 && !cfg.LoadSamples {
-		return fmt.Errorf("index requires at least one -dir source, configured source, or -load-samples")
+	if len(syncSpecs) == 0 {
+		return fmt.Errorf("index requires at least one -dir source or configured source (e.g. -dir .)")
 	}
 
-	needLLM := !cfg.NoLLM && kb.ContainsAudioFiles(syncSpecs)
+	needLLM := !cfg.NoLLM && (kb.ContainsAudioFiles(syncSpecs) || (kb.HasFFmpeg() && kb.ContainsVideoFiles(syncSpecs)))
 	st, embedder, generator, err := openStack(ctx, cfg, needLLM, nil)
 	if err != nil {
 		return err
@@ -542,37 +556,21 @@ func runIndex(ctx context.Context, cfg config.Config, jsonOut bool) error {
 
 	svc := newKBService(st, embedder, generator, cfg, syncSpecs)
 
-	var samplesLoaded int
-	if cfg.LoadSamples {
-		loaded, sampleErr := svc.LoadSamples(ctx)
-		if sampleErr != nil {
-			return fmt.Errorf("preload sample workspace: %w", sampleErr)
-		}
-		samplesLoaded = len(loaded)
-	}
-
-	var reports []kb.SyncReport
-	if len(syncSpecs) > 0 {
-		reports, err = svc.SyncAll(ctx)
-		if err != nil {
-			return err
-		}
+	reports, err := svc.SyncAll(ctx)
+	if err != nil {
+		return err
 	}
 
 	if jsonOut {
 		return encodeJSONStdout(map[string]any{
-			"samples_loaded": samplesLoaded,
-			"reports":        reports,
+			"reports": reports,
 		})
 	}
 
-	if samplesLoaded > 0 {
-		fmt.Printf("samples: indexed %d sources\n", samplesLoaded)
-	}
 	for _, rep := range reports {
-		fmt.Printf("%s (collection=%s): scanned=%d indexed=%d updated=%d unchanged=%d pruned=%d skipped_depth=%d skipped_audio=%d skipped_large=%d\n",
+		fmt.Printf("%s (collection=%s): scanned=%d indexed=%d updated=%d unchanged=%d pruned=%d skipped_depth=%d skipped_audio=%d skipped_video=%d skipped_large=%d\n",
 			rep.Path, rep.Collection, rep.Scanned, rep.Indexed, rep.Updated, rep.Unchanged,
-			rep.Pruned, rep.SkippedDepth, rep.SkippedAudio, rep.SkippedLarge)
+			rep.Pruned, rep.SkippedDepth, rep.SkippedAudio, rep.SkippedVideo, rep.SkippedLarge)
 	}
 	return nil
 }
@@ -700,7 +698,7 @@ func runAsk(ctx context.Context, cfg config.Config, ov cliOverrides, visited map
 }
 
 func openStack(ctx context.Context, cfg config.Config, needLLM bool, logger *slog.Logger) (*store.Store, engine.Embedder, engine.Generator, error) {
-	libDir, embedPath, modelPath, err := resolveArtifacts(ctx, cfg, needLLM, logger)
+	libDir, embedPath, modelPath, err := resolveArtifacts(ctx, cfg, needLLM, logger, nil)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -763,19 +761,78 @@ func openStack(ctx context.Context, cfg config.Config, needLLM bool, logger *slo
 	return st, embedder, generator, nil
 }
 
-func newKBService(st *store.Store, emb engine.Embedder, gen engine.Generator, cfg config.Config, specs []kb.SyncSourceSpec) *kb.Service {
-	return kb.NewService(
-		st,
-		emb,
-		gen,
+func provisionModels(ctx context.Context, cfg config.Config, needLLM bool, svc *kb.Service, logger *slog.Logger) error {
+	libDir, embedPath, modelPath, err := resolveArtifacts(ctx, cfg, needLLM, logger, svc.SetModelStatus)
+	if err != nil {
+		return err
+	}
+
+	queueDepth := cfg.MaxQueueDepth
+	if queueDepth == 0 {
+		queueDepth = -1 // 0 in config means unlimited waiting
+	}
+
+	svc.SetModelStatus("loading_embedder", "Loading EmbeddingGemma 2...")
+	if logger != nil {
+		logger.Info("Loading embedding model", "detail", embedPath)
+	}
+	embedder, err := engine.NewLiteRTEmbedder(ctx, engine.Config{
+		LibDir:        libDir,
+		ModelPath:     embedPath,
+		Backend:       cfg.Backend,
+		VisionBackend: cfg.VisionBackend,
+		AudioBackend:  cfg.AudioBackend,
+		MaxQueueDepth: queueDepth,
+		CacheDir:      cfg.CacheDir,
+	})
+	if err != nil {
+		return err
+	}
+	svc.SetEmbedder(embedder)
+
+	if needLLM {
+		svc.SetModelStatus("loading_llm", "Loading Gemma 4...")
+		if logger != nil {
+			logger.Info("Loading generative model", "detail", modelPath)
+		}
+		gen, genErr := engine.NewLiteRTGenerator(ctx, engine.Config{
+			LibDir:        libDir,
+			ModelPath:     modelPath,
+			Backend:       cfg.Backend,
+			VisionBackend: cfg.VisionBackend,
+			AudioBackend:  cfg.AudioBackend,
+			MaxTokens:     cfg.MaxTokens,
+			MaxQueueDepth: queueDepth,
+			CacheDir:      cfg.CacheDir,
+		})
+		if genErr != nil {
+			return genErr
+		}
+		svc.SetGenerator(gen)
+	}
+
+	svc.SetModelsReady()
+	if logger != nil {
+		logger.Info("models ready", "llm_enabled", needLLM)
+	}
+	return nil
+}
+
+func newKBService(st *store.Store, emb engine.Embedder, gen engine.Generator, cfg config.Config, specs []kb.SyncSourceSpec, extraOpts ...kb.ServiceOption) *kb.Service {
+	opts := []kb.ServiceOption{
 		kb.WithChunkOptions(chunk.Options{MaxChars: cfg.ChunkSize, OverlapChars: cfg.ChunkOverlap}),
 		kb.WithRetrievalDefaults(cfg.TopK, cfg.Alpha, cfg.Dim, cfg.VisualTokenBudget),
 		kb.WithSyncSources(specs),
-	)
+	}
+	opts = append(opts, extraOpts...)
+	return kb.NewService(st, emb, gen, opts...)
 }
 
-func resolveArtifacts(ctx context.Context, cfg config.Config, needLLM bool, logger *slog.Logger) (libDir, embedPath, modelPath string, err error) {
-	status := func(msg string) {
+func resolveArtifacts(ctx context.Context, cfg config.Config, needLLM bool, logger *slog.Logger, onProgress func(phase, msg string)) (libDir, embedPath, modelPath string, err error) {
+	status := func(phase, msg string) {
+		if onProgress != nil {
+			onProgress(phase, msg)
+		}
 		if logger != nil {
 			logger.Info(msg)
 		} else {
@@ -785,7 +842,7 @@ func resolveArtifacts(ctx context.Context, cfg config.Config, needLLM bool, logg
 
 	libDir = cfg.LibPath
 	if libDir == "" && cfg.GetLib != "" {
-		status(fmt.Sprintf("Staging LiteRT-LM %s shared libraries...", cfg.GetLib))
+		status("staging_lib", fmt.Sprintf("Staging LiteRT-LM shared libraries (%s)...", cfg.GetLib))
 		libDir, err = litertlm.FetchLib(ctx, "", "", cfg.GetLib)
 		if err != nil {
 			return "", "", "", fmt.Errorf("fetch library: %w", err)
@@ -794,7 +851,7 @@ func resolveArtifacts(ctx context.Context, cfg config.Config, needLLM bool, logg
 
 	embedPath = cfg.EmbedPath
 	if embedPath == "" && cfg.GetEmbed != "" {
-		status(fmt.Sprintf("Staging embedding model (%s)...", cfg.GetEmbed))
+		status("staging_embedder", fmt.Sprintf("Staging embedding model (%s)...", cfg.GetEmbed))
 		embedPath, err = litertlm.FetchModel(ctx, cfg.GetEmbed)
 		if err != nil {
 			return "", "", "", fmt.Errorf("fetch embedding model: %w", err)
@@ -807,7 +864,7 @@ func resolveArtifacts(ctx context.Context, cfg config.Config, needLLM bool, logg
 	if needLLM {
 		modelPath = cfg.ModelPath
 		if modelPath == "" && cfg.GetModel != "" {
-			status(fmt.Sprintf("Staging generative model (%s)...", cfg.GetModel))
+			status("staging_llm", fmt.Sprintf("Staging generative model (%s)...", cfg.GetModel))
 			modelPath, err = litertlm.FetchModel(ctx, cfg.GetModel)
 			if err != nil {
 				return "", "", "", fmt.Errorf("fetch model: %w", err)
@@ -879,7 +936,7 @@ func printRootUsage(w io.Writer) {
 
 Usage:
   know-now [serve] [flags]      Start the HTTP server and embedded web UI (default)
-  know-now index   [flags]      Index directories or sample data into SQLite and exit
+  know-now index   [flags]      Index local directories into SQLite and exit
   know-now search  [flags] <q>  Run hybrid BM25 + EmbeddingGemma 2 lookup without loading Gemma 4
   know-now ask     [flags] <q>  Stream a grounded or tool-driven answer to stdout
 

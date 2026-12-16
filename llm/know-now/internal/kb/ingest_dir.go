@@ -2,6 +2,7 @@ package kb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -34,12 +35,13 @@ type SyncReport struct {
 	Unchanged    int    `json:"unchanged"`
 	SkippedDepth int    `json:"skipped_depth"`
 	SkippedAudio int    `json:"skipped_audio"`
+	SkippedVideo int    `json:"skipped_video"`
 	SkippedLarge int    `json:"skipped_large"`
 	SkippedOther int    `json:"skipped_other"`
 	Pruned       int    `json:"pruned"`
 }
 
-// ClassifyFile maps a filename extension to its ingestion kind ("text", "image", "audio")
+// ClassifyFile maps a filename extension to its ingestion kind ("text", "image", "audio", "video")
 // and canonical MIME type.
 func ClassifyFile(name string) (kind, mime string, ok bool) {
 	switch strings.ToLower(filepath.Ext(name)) {
@@ -67,6 +69,14 @@ func ClassifyFile(name string) (kind, mime string, ok bool) {
 		return "audio", "audio/mp4", true
 	case ".aac":
 		return "audio", "audio/aac", true
+	case ".mp4":
+		return "video", "video/mp4", true
+	case ".mov":
+		return "video", "video/quicktime", true
+	case ".mkv":
+		return "video", "video/x-matroska", true
+	case ".webm":
+		return "video", "video/webm", true
 	default:
 		return "", "", false
 	}
@@ -75,11 +85,21 @@ func ClassifyFile(name string) (kind, mime string, ok bool) {
 // ContainsAudioFiles reports whether any file matching the configured sync specs is audio,
 // allowing batch indexers to skip loading Gemma 4 when only text or images are present.
 func ContainsAudioFiles(specs []SyncSourceSpec) bool {
+	return containsKindFiles(specs, "audio")
+}
+
+// ContainsVideoFiles reports whether any file matching the configured sync specs is video,
+// allowing batch indexers to load Gemma 4 only when video audio-track transcription is possible.
+func ContainsVideoFiles(specs []SyncSourceSpec) bool {
+	return containsKindFiles(specs, "video")
+}
+
+func containsKindFiles(specs []SyncSourceSpec, targetKind string) bool {
 	found := false
 	for _, spec := range specs {
 		var rep SyncReport
 		_ = walkSourceFiles(context.Background(), spec, &rep, func(w walkedFile) error {
-			if w.kind == "audio" {
+			if w.kind == targetKind {
 				found = true
 				return fs.SkipAll
 			}
@@ -102,13 +122,6 @@ func (s *Service) IngestFile(ctx context.Context, path string, meta IngestMeta) 
 	if !ok {
 		return store.SourceSummary{}, fmt.Errorf("kb: unsupported file extension for %q", filepath.Base(absPath))
 	}
-	data, err := os.ReadFile(absPath)
-	if err != nil {
-		return store.SourceSummary{}, fmt.Errorf("kb: read file %q: %w", absPath, err)
-	}
-	if len(data) == 0 {
-		return store.SourceSummary{}, fmt.Errorf("kb: file %q is empty", filepath.Base(absPath))
-	}
 
 	if meta.Origin == "" {
 		meta.Origin = "file"
@@ -119,6 +132,35 @@ func (s *Service) IngestFile(ctx context.Context, path string, meta IngestMeta) 
 	if meta.ID == "" {
 		meta.ID = pathSourceID(meta.SourcePath)
 	}
+
+	if kind == "video" {
+		if !s.canExtractVideo() {
+			return store.SourceSummary{}, ErrFFmpegMissing
+		}
+		info, statErr := os.Stat(absPath)
+		if statErr != nil {
+			return store.SourceSummary{}, fmt.Errorf("kb: stat file %q: %w", absPath, statErr)
+		}
+		if info.Size() == 0 {
+			return store.SourceSummary{}, fmt.Errorf("kb: file %q is empty", filepath.Base(absPath))
+		}
+		if meta.ContentHash == "" {
+			hash, hashErr := sha256File(absPath)
+			if hashErr != nil {
+				return store.SourceSummary{}, fmt.Errorf("kb: hash file %q: %w", absPath, hashErr)
+			}
+			meta.ContentHash = hash
+		}
+		return s.ingestVideoPathWithMeta(ctx, filepath.Base(absPath), mime, absPath, info.Size(), meta)
+	}
+
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return store.SourceSummary{}, fmt.Errorf("kb: read file %q: %w", absPath, err)
+	}
+	if len(data) == 0 {
+		return store.SourceSummary{}, fmt.Errorf("kb: file %q is empty", filepath.Base(absPath))
+	}
 	if meta.ContentHash == "" {
 		meta.ContentHash = sha256Hex(data)
 	}
@@ -127,11 +169,34 @@ func (s *Service) IngestFile(ctx context.Context, path string, meta IngestMeta) 
 
 // SyncAll runs SyncDir sequentially across all configured SyncSources.
 func (s *Service) SyncAll(ctx context.Context) ([]SyncReport, error) {
+	if len(s.syncSources) == 0 {
+		return nil, nil
+	}
+	if _, err := s.getEmbedder(); err != nil {
+		return nil, err
+	}
+	if s.HasLLM() {
+		if _, err := s.getGenerator(); err != nil {
+			return nil, err
+		}
+	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	s.beginIndexOp(true, "", "")
+	var syncErr error
+	defer func() {
+		s.endIndexOp(syncErr)
+	}()
+
+	s.setIndexTotal(countSyncFiles(ctx, s.syncSources))
+
 	reports := make([]SyncReport, 0, len(s.syncSources))
 	for _, spec := range s.syncSources {
-		rep, err := s.SyncDir(ctx, spec)
+		rep, err := s.syncDirLocked(ctx, spec)
 		if err != nil {
-			return reports, err
+			syncErr = err
+			return reports, syncErr
 		}
 		reports = append(reports, rep)
 	}
@@ -141,9 +206,49 @@ func (s *Service) SyncAll(ctx context.Context) ([]SyncReport, error) {
 // SyncDir incrementally indexes supported files under spec.Path using Go's stdlib
 // filepath.WalkDir with depth caps, ignore rules, and SHA-256 content-hash checks.
 func (s *Service) SyncDir(ctx context.Context, spec SyncSourceSpec) (SyncReport, error) {
+	if _, err := s.getEmbedder(); err != nil {
+		return SyncReport{}, err
+	}
+	if s.HasLLM() {
+		if _, err := s.getGenerator(); err != nil {
+			return SyncReport{}, err
+		}
+	}
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
+	s.beginIndexOp(true, strings.TrimSpace(spec.Collection), "")
+	var syncErr error
+	defer func() {
+		s.endIndexOp(syncErr)
+	}()
+
+	s.setIndexTotal(countSyncFiles(ctx, []SyncSourceSpec{spec}))
+
+	rep, err := s.syncDirLocked(ctx, spec)
+	if err != nil {
+		syncErr = err
+		return rep, syncErr
+	}
+	return rep, nil
+}
+
+func countSyncFiles(ctx context.Context, specs []SyncSourceSpec) int {
+	total := 0
+	for _, spec := range specs {
+		if strings.TrimSpace(spec.Path) == "" {
+			continue
+		}
+		var scratch SyncReport
+		_ = walkSourceFiles(ctx, spec, &scratch, func(walkedFile) error {
+			total++
+			return nil
+		})
+	}
+	return total
+}
+
+func (s *Service) syncDirLocked(ctx context.Context, spec SyncSourceSpec) (SyncReport, error) {
 	if strings.TrimSpace(spec.Path) == "" {
 		return SyncReport{}, fmt.Errorf("kb: sync source path is empty")
 	}
@@ -164,9 +269,54 @@ func (s *Service) SyncDir(ctx context.Context, spec SyncSourceSpec) (SyncReport,
 	seen := make(map[string]struct{})
 	err = walkSourceFiles(ctx, spec, &report, func(w walkedFile) error {
 		seen[w.absPath] = struct{}{}
+		s.setIndexCurrent(collection, w.rel)
 
-		if w.kind == "audio" && s.generator == nil {
-			report.SkippedAudio++
+		if w.kind == "audio" {
+			if _, genErr := s.getGenerator(); genErr != nil {
+				if errors.Is(genErr, ErrLLMDisabled) {
+					report.SkippedAudio++
+					s.addIndexProgress(1, 0, 0, 0)
+					return nil
+				}
+				return genErr
+			}
+		}
+		if w.kind == "video" {
+			if !s.canExtractVideo() {
+				report.SkippedVideo++
+				s.addIndexProgress(1, 0, 0, 0)
+				return nil
+			}
+			hash, hashErr := sha256File(w.absPath)
+			if hashErr != nil {
+				return fmt.Errorf("kb: hash %q: %w", w.absPath, hashErr)
+			}
+			existing, lookupErr := s.store.GetSourceByPath(ctx, w.absPath)
+			if lookupErr == nil && existing.ContentHash == hash && existing.Collection == collection {
+				report.Unchanged++
+				s.addIndexProgress(1, 0, 0, 1)
+				return nil
+			}
+			id := pathSourceID(w.absPath)
+			if existing.ID != "" {
+				id = existing.ID
+			}
+			if _, inErr := s.ingestVideoPathWithMeta(ctx, w.name, w.mime, w.absPath, w.size, IngestMeta{
+				ID:          id,
+				Origin:      "file",
+				SourcePath:  w.absPath,
+				ContentHash: hash,
+				Collection:  collection,
+			}); inErr != nil {
+				return fmt.Errorf("kb: ingest %q: %w", w.absPath, inErr)
+			}
+			if lookupErr == nil {
+				report.Updated++
+				s.addIndexProgress(1, 0, 1, 0)
+			} else {
+				report.Indexed++
+				s.addIndexProgress(1, 1, 0, 0)
+			}
 			return nil
 		}
 
@@ -176,10 +326,12 @@ func (s *Service) SyncDir(ctx context.Context, spec SyncSourceSpec) (SyncReport,
 		}
 		if len(strings.TrimSpace(string(data))) == 0 && w.kind == "text" {
 			report.SkippedOther++
+			s.addIndexProgress(1, 0, 0, 0)
 			return nil
 		}
 		if len(data) == 0 {
 			report.SkippedOther++
+			s.addIndexProgress(1, 0, 0, 0)
 			return nil
 		}
 
@@ -188,6 +340,7 @@ func (s *Service) SyncDir(ctx context.Context, spec SyncSourceSpec) (SyncReport,
 		if lookupErr == nil {
 			if existing.ContentHash == hash && existing.Collection == collection {
 				report.Unchanged++
+				s.addIndexProgress(1, 0, 0, 1)
 				return nil
 			}
 		}
@@ -208,8 +361,10 @@ func (s *Service) SyncDir(ctx context.Context, spec SyncSourceSpec) (SyncReport,
 		}
 		if lookupErr == nil {
 			report.Updated++
+			s.addIndexProgress(1, 0, 1, 0)
 		} else {
 			report.Indexed++
+			s.addIndexProgress(1, 1, 0, 0)
 		}
 		return nil
 	})
@@ -252,10 +407,6 @@ func walkSourceFiles(ctx context.Context, spec SyncSourceSpec, report *SyncRepor
 	}
 	if _, statErr := os.Stat(absRoot); statErr != nil {
 		return fmt.Errorf("kb: stat sync path %q: %w", absRoot, statErr)
-	}
-	maxBytes := spec.MaxFileBytes
-	if maxBytes <= 0 {
-		maxBytes = defaultMaxFileBytes
 	}
 
 	return filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
@@ -320,7 +471,7 @@ func walkSourceFiles(ctx context.Context, spec SyncSourceSpec, report *SyncRepor
 			report.SkippedOther++
 			return nil
 		}
-		if info.Size() > maxBytes {
+		if info.Size() > maxBytesForKind(spec.MaxFileBytes, kind) {
 			report.SkippedLarge++
 			return nil
 		}
@@ -355,6 +506,16 @@ func isIgnoredDirName(name string) bool {
 	default:
 		return false
 	}
+}
+
+func maxBytesForKind(configured int64, kind string) int64 {
+	if configured <= 0 || (configured == defaultMaxFileBytes && kind == "video") {
+		if kind == "video" {
+			return defaultMaxVideoBytes
+		}
+		return defaultMaxFileBytes
+	}
+	return configured
 }
 
 func matchesAnyGlob(patterns []string, baseName, relPath string) bool {

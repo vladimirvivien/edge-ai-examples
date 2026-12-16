@@ -98,6 +98,7 @@ type Embedder interface {
 	EmbedText(ctx context.Context, text string, dim int) ([]float32, error)
 	EmbedBatch(ctx context.Context, texts []string) ([][]float32, error)
 	EmbedImage(ctx context.Context, data []byte, mime string) ([]float32, error)
+	EmbedImages(ctx context.Context, imgs []ImageInput) ([]float32, error)
 	Capabilities() ModelSummary
 	Close() error
 }

@@ -27,7 +27,7 @@ Examples are organized by domain track. Each example lives in its own isolated G
 
 | Module | Stack | Summary |
 | :--- | :--- | :--- |
-| [`llm/know-now`](llm/know-now/README.md) | `litertlm-go`, `modernc.org/sqlite`, `net/http` | Offline multimodal knowledge search CLI and aggregation service (`know-now`) combining SQLite FTS5, `EmbeddingGemma 2`, incremental directory sync, `Gemma 4` tool calling, audio transcription, and Fast vs. Thinking comparison |
+| [`llm/know-now`](llm/know-now/README.md) | `litertlm-go`, `modernc.org/sqlite`, `net/http` | Offline multimodal knowledge search program (`know-now`) runnable as a headless CLI or local HTTP server, combining SQLite FTS5, `EmbeddingGemma 2`, incremental directory sync, optional `ffmpeg` short-video indexing, `Gemma 4` tool calling, audio transcription, and Fast vs. Thinking comparison |
 
 ## Prerequisites
 
