@@ -25,7 +25,7 @@ func TestDefaultsAndZeroOverrides(t *testing.T) {
 		"request_timeout": "2m30s",
 		"sync_interval": "15m",
 		"sources": [
-			{"path": "./notes", "collection": "work"}
+			{"path": "./notes"}
 		]
 	}`
 	if err := os.WriteFile(cfgPath, []byte(payload), 0o600); err != nil {
@@ -55,7 +55,7 @@ func TestDefaultsAndZeroOverrides(t *testing.T) {
 	if d, err := cfg.RequestTimeoutDuration(); err != nil || d != 150*time.Second {
 		t.Fatalf("RequestTimeoutDuration = %v, err=%v", d, err)
 	}
-	if len(cfg.Sources) != 1 || cfg.Sources[0].Collection != "work" {
+	if len(cfg.Sources) != 1 || cfg.Sources[0].Path != "./notes" {
 		t.Fatalf("unexpected sources: %+v", cfg.Sources)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/vladimirvivien/edge-ai-examples/llm/know-now/internal/engine"
 	"github.com/vladimirvivien/edge-ai-examples/llm/know-now/internal/store"
@@ -173,7 +174,7 @@ func TestMultimodalIngestAndAsk(t *testing.T) {
 		t.Fatalf("WriteFile diagram: %v", err)
 	}
 
-	rep, err := svc.SyncDir(ctx, SyncSourceSpec{Path: workspace, Collection: "ops"})
+	rep, err := svc.SyncDir(ctx, SyncSourceSpec{Path: workspace})
 	if err != nil {
 		t.Fatalf("SyncDir: %v", err)
 	}
@@ -181,18 +182,14 @@ func TestMultimodalIngestAndAsk(t *testing.T) {
 		t.Fatalf("expected 3 synced sources, got %+v", rep)
 	}
 
-	// Indexing existing -dir files must NOT duplicate them into <db>.files/.
-	if _, statErr := os.Stat(svc.FilesDir()); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected no managed files dir for -dir-only sync, got err=%v", statErr)
+	// Indexing existing -dir files keeps originals in place on disk without duplicating files.
+	audPath := filepath.Join(workspace, "memo.wav")
+	if writeErr := os.WriteFile(audPath, []byte("RIFFFAKEWAVE"), 0o600); writeErr != nil {
+		t.Fatalf("WriteFile audio: %v", writeErr)
 	}
-
-	// Uploaded audio persists to <db>.files/ and transcribes via Gemma 4.
-	audSrc, err := svc.IngestAudio(ctx, "", "memo.wav", "audio/wav", []byte("RIFFFAKEWAVE"))
-	if err != nil || audSrc.Kind != "audio" || audSrc.ChunkCount == 0 || audSrc.SourcePath == "" {
-		t.Fatalf("IngestAudio unexpected: %+v err=%v", audSrc, err)
-	}
-	if _, statErr := os.Stat(audSrc.SourcePath); statErr != nil {
-		t.Fatalf("expected managed audio file on disk at %q: %v", audSrc.SourcePath, statErr)
+	audSrc, err := svc.IngestFile(ctx, audPath, IngestMeta{})
+	if err != nil || audSrc.Kind != "audio" || audSrc.ChunkCount == 0 || audSrc.SourcePath != audPath || audSrc.Collection != filepath.Clean(workspace) {
+		t.Fatalf("IngestFile audio unexpected: %+v err=%v", audSrc, err)
 	}
 
 	// Hybrid Ask reads matched PNG diagram directly from source_path on disk.
@@ -249,12 +246,12 @@ func TestMultimodalIngestAndAsk(t *testing.T) {
 		t.Fatalf("unexpected compare done lanes: %v", lanes)
 	}
 
-	// Deleting an uploaded source removes its managed copy; deleting a -dir source leaves the user file intact.
+	// Deleting any source removes SQLite records without deleting user files on disk.
 	if delErr := svc.DeleteSource(ctx, audSrc.ID); delErr != nil {
-		t.Fatalf("DeleteSource upload: %v", delErr)
+		t.Fatalf("DeleteSource audio file: %v", delErr)
 	}
-	if _, statErr := os.Stat(audSrc.SourcePath); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected managed upload file deleted, got err=%v", statErr)
+	if _, statErr := os.Stat(audPath); statErr != nil {
+		t.Fatalf("expected audio file preserved on disk after DeleteSource: %v", statErr)
 	}
 	docSrc, err := svc.store.GetSourceByPath(ctx, docPath)
 	if err != nil {
@@ -305,10 +302,15 @@ func TestPendingModelsLifecycle(t *testing.T) {
 	if _, searchErr := svc.Search(ctx, SearchRequest{Query: "thermal"}); !errors.Is(searchErr, ErrModelsLoading) {
 		t.Fatalf("expected ErrModelsLoading from vector Search, got %v", searchErr)
 	}
-	if _, ingErr := svc.IngestText(ctx, "", "note.md", "text/markdown", "# Note\n\nThermal test."); !errors.Is(ingErr, ErrModelsLoading) {
-		t.Fatalf("expected ErrModelsLoading from IngestText, got %v", ingErr)
+	pendDir := t.TempDir()
+	notePath := filepath.Join(pendDir, "note.md")
+	if writeErr := os.WriteFile(notePath, []byte("# Note\n\nThermal test."), 0o600); writeErr != nil {
+		t.Fatalf("WriteFile note: %v", writeErr)
 	}
-	if _, syncErr := svc.SyncDir(ctx, SyncSourceSpec{Path: t.TempDir()}); !errors.Is(syncErr, ErrModelsLoading) {
+	if _, ingErr := svc.IngestFile(ctx, notePath, IngestMeta{}); !errors.Is(ingErr, ErrModelsLoading) {
+		t.Fatalf("expected ErrModelsLoading from IngestFile, got %v", ingErr)
+	}
+	if _, syncErr := svc.SyncDir(ctx, SyncSourceSpec{Path: pendDir}); !errors.Is(syncErr, ErrModelsLoading) {
 		t.Fatalf("expected ErrModelsLoading from SyncDir, got %v", syncErr)
 	}
 
@@ -321,8 +323,12 @@ func TestPendingModelsLifecycle(t *testing.T) {
 	// Load embedder first: ingestion works while CheckChatReady still waits on LLM.
 	svc.SetModelStatus("loading_embedder", "Loading EmbeddingGemma 2...")
 	svc.SetEmbedder(&fakeEmbedder{})
-	if _, ingErr := svc.IngestText(ctx, "", "runbook.md", "text/markdown", "# Runbook\n\nThermal throttling starts at 85C."); ingErr != nil {
-		t.Fatalf("IngestText after embedder loaded: %v", ingErr)
+	runbookPath := filepath.Join(pendDir, "runbook.md")
+	if writeErr := os.WriteFile(runbookPath, []byte("# Runbook\n\nThermal throttling starts at 85C."), 0o600); writeErr != nil {
+		t.Fatalf("WriteFile runbook: %v", writeErr)
+	}
+	if _, ingErr := svc.IngestFile(ctx, runbookPath, IngestMeta{}); ingErr != nil {
+		t.Fatalf("IngestFile after embedder loaded: %v", ingErr)
 	}
 	if checkErr := svc.CheckChatReady(); !errors.Is(checkErr, ErrModelsLoading) {
 		t.Fatalf("expected ErrModelsLoading while only embedder ready, got %v", checkErr)
@@ -361,4 +367,98 @@ func TestPendingModelsLifecycle(t *testing.T) {
 	if checkErr := svcErr.CheckChatReady(); !errors.Is(checkErr, ErrModelsFailed) {
 		t.Fatalf("expected ErrModelsFailed from CheckChatReady, got %v", checkErr)
 	}
+}
+
+func TestAddListRemoveSyncDirs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "dirs.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("store.Close: %v", closeErr)
+		}
+	})
+
+	cfgDir := t.TempDir()
+	uiDir := t.TempDir()
+	uiFile := filepath.Join(uiDir, "ops-guide.md")
+	if writeErr := os.WriteFile(uiFile, []byte("# Ops\n\nRestart thermal daemon if fan rpm drops."), 0o600); writeErr != nil {
+		t.Fatalf("WriteFile uiFile: %v", writeErr)
+	}
+
+	svc := NewService(st, &fakeEmbedder{}, &fakeGenerator{},
+		WithSyncSources([]SyncSourceSpec{{Path: cfgDir}}),
+		WithSyncDefaults(4, 0, true),
+	)
+	t.Cleanup(func() { _ = svc.Close() })
+
+	// Missing paths and regular files are rejected.
+	if _, _, addErr := svc.AddSyncDir(ctx, filepath.Join(uiDir, "missing")); addErr == nil {
+		t.Fatalf("expected error for missing directory")
+	}
+	if _, _, addErr := svc.AddSyncDir(ctx, uiFile); addErr == nil {
+		t.Fatalf("expected error when adding regular file instead of directory")
+	}
+
+	info, started, err := svc.AddSyncDir(ctx, uiDir)
+	if err != nil || !started || info.FromConfig || info.Path != filepath.Clean(uiDir) {
+		t.Fatalf("AddSyncDir unexpected: info=%+v started=%v err=%v", info, started, err)
+	}
+
+	// Wait until background SyncDir finishes indexing uiFile.
+	if waitErr := waitForSourcesCount(ctx, svc, 1); waitErr != nil {
+		t.Fatalf("waitForSourcesCount: %v", waitErr)
+	}
+
+	cols, err := svc.ListCollections(ctx)
+	if err != nil || len(cols) != 1 || cols[0].Name != filepath.Clean(uiDir) {
+		t.Fatalf("expected directory path collection in ListCollections, got %+v err=%v", cols, err)
+	}
+
+	// Reopening Service loads persisted UI directories from SQLite.
+	svc2 := NewService(st, &fakeEmbedder{}, &fakeGenerator{},
+		WithSyncSources([]SyncSourceSpec{{Path: cfgDir}}),
+	)
+	t.Cleanup(func() { _ = svc2.Close() })
+	dirs := svc2.ListSyncDirs()
+	if len(dirs) != 2 || !dirs[0].FromConfig || dirs[1].FromConfig || dirs[1].Path != filepath.Clean(uiDir) {
+		t.Fatalf("unexpected reopened ListSyncDirs: %+v", dirs)
+	}
+
+	// CLI/config dirs cannot be removed via RemoveSyncDir.
+	if rmErr := svc2.RemoveSyncDir(ctx, cfgDir, true); !errors.Is(rmErr, ErrConfiguredSyncDir) {
+		t.Fatalf("expected ErrConfiguredSyncDir removing CLI dir, got %v", rmErr)
+	}
+
+	// Removing UI dir with prune=true clears SQLite records while keeping the file on disk.
+	if rmErr := svc2.RemoveSyncDir(ctx, uiDir, true); rmErr != nil {
+		t.Fatalf("RemoveSyncDir uiDir: %v", rmErr)
+	}
+	sources, err := svc2.ListSources(ctx)
+	if err != nil || len(sources) != 0 {
+		t.Fatalf("expected sources pruned after RemoveSyncDir, got %+v err=%v", sources, err)
+	}
+	if _, statErr := os.Stat(uiFile); statErr != nil {
+		t.Fatalf("expected disk file preserved after RemoveSyncDir: %v", statErr)
+	}
+}
+
+func waitForSourcesCount(ctx context.Context, svc *Service, want int) error {
+	for range 200 {
+		st, err := svc.Status(ctx)
+		if err == nil && !st.Indexing.Active && st.Stats.Sources >= want {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for %d indexed sources", want)
 }

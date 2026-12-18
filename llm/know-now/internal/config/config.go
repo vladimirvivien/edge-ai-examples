@@ -24,9 +24,9 @@ const (
 )
 
 // SourceConfig declares a filesystem directory (or single file) to index and sync.
+// Its resolved directory path serves as its collection identifier.
 type SourceConfig struct {
 	Path         string   `json:"path"`
-	Collection   string   `json:"collection"`
 	Include      []string `json:"include,omitempty"`
 	Exclude      []string `json:"exclude,omitempty"`
 	MaxDepth     *int     `json:"max_depth,omitempty"`

@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -116,6 +116,7 @@ func newTestServerWith(t *testing.T, withLLM bool, opts Options, kbOpts []kb.Ser
 		gen = &stubGenerator{}
 	}
 	svc := kb.NewService(st, &stubEmbedder{}, gen, kbOpts...)
+	t.Cleanup(func() { _ = svc.Close() })
 	srv, err := NewWithOptions(svc, opts)
 	if err != nil {
 		t.Fatalf("server.NewWithOptions: %v", err)
@@ -145,6 +146,10 @@ func TestServerRoutesAndSSE(t *testing.T) {
 	if !strings.Contains(string(htmlBytes), "pillIndexing") || !strings.Contains(string(htmlBytes), "indexingBanner") {
 		t.Fatalf("embedded UI missing indexing progress elements")
 	}
+	if !strings.Contains(string(htmlBytes), "dirForm") || !strings.Contains(string(htmlBytes), "dirPathInput") ||
+		strings.Contains(string(htmlBytes), "dropzone") || strings.Contains(string(htmlBytes), "dirCollectionInput") {
+		t.Fatalf("embedded UI should use folder-only local folder controls")
+	}
 
 	// Status endpoint exposes idle indexing progress metadata.
 	resp, err = http.Get(ts.URL + "/api/status")
@@ -158,57 +163,128 @@ func TestServerRoutesAndSSE(t *testing.T) {
 		t.Fatalf("unexpected /api/status response: status=%d err=%v payload=%+v", resp.StatusCode, decErr, stPayload)
 	}
 
-	// Upload note via multipart upload.
-	var mp bytes.Buffer
-	mw := multipart.NewWriter(&mp)
-	fw, err := mw.CreateFormFile("file", "custom.md")
+	// Upload route is removed.
+	resp, err = http.Post(ts.URL+"/api/sources/upload", "application/json", strings.NewReader(`{}`))
 	if err != nil {
-		t.Fatalf("CreateFormFile: %v", err)
-	}
-	_, _ = fw.Write([]byte("# Custom\n\nCustom edge note content."))
-	_ = mw.WriteField("collection", "field")
-	_ = mw.Close()
-
-	resp, err = http.Post(ts.URL+"/api/sources/upload", mw.FormDataContentType(), &mp)
-	if err != nil {
-		t.Fatalf("POST /api/sources/upload: %v", err)
-	}
-	var upPayload struct {
-		Source store.SourceSummary `json:"source"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&upPayload)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated || upPayload.Source.Name != "custom.md" || upPayload.Source.Collection != "field" {
-		t.Fatalf("unexpected upload response: status=%d payload=%+v", resp.StatusCode, upPayload)
-	}
-
-	// Upsert direct JSON API source & inspect collections.
-	resp, err = http.Post(ts.URL+"/api/sources/upsert", "application/json", strings.NewReader(`{
-		"name": "alert.md",
-		"path": "infra/alert.md",
-		"collection": "ops",
-		"content": "# Alert\n\nDirect API pushed alert note."
-	}`))
-	if err != nil {
-		t.Fatalf("POST /api/sources/upsert: %v", err)
+		t.Fatalf("POST removed upload route: %v", err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("upsert status=%d", resp.StatusCode)
+	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 404/405 for removed upload route, got %d", resp.StatusCode)
+	}
+
+	// Reject nonexistent directory in POST /api/dirs.
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	badReq, _ := json.Marshal(map[string]string{"path": missingDir})
+	resp, err = http.Post(ts.URL+"/api/dirs", "application/json", strings.NewReader(string(badReq)))
+	if err != nil {
+		t.Fatalf("POST /api/dirs missing: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing directory, got %d", resp.StatusCode)
+	}
+
+	// Add two local folders via POST /api/dirs.
+	fieldDir := t.TempDir()
+	fieldFile := filepath.Join(fieldDir, "custom.md")
+	if writeErr := os.WriteFile(fieldFile, []byte("# Custom\n\nCustom edge note content."), 0o600); writeErr != nil {
+		t.Fatalf("WriteFile custom.md: %v", writeErr)
+	}
+	opsDir := t.TempDir()
+	opsFile := filepath.Join(opsDir, "alert.md")
+	if writeErr := os.WriteFile(opsFile, []byte("# Alert\n\nDirect folder indexed alert note."), 0o600); writeErr != nil {
+		t.Fatalf("WriteFile alert.md: %v", writeErr)
+	}
+
+	for _, dir := range []string{fieldDir, opsDir} {
+		payload, _ := json.Marshal(map[string]string{"path": dir})
+		resp, err = http.Post(ts.URL+"/api/dirs", "application/json", strings.NewReader(string(payload)))
+		if err != nil {
+			t.Fatalf("POST /api/dirs %s: %v", dir, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST /api/dirs %s status=%d", dir, resp.StatusCode)
+		}
+	}
+
+	// Poll /api/status briefly until background indexing completes for both folders.
+	var customID string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err = http.Get(ts.URL + "/api/status")
+		if err == nil {
+			var cur kb.Status
+			_ = json.NewDecoder(resp.Body).Decode(&cur)
+			_ = resp.Body.Close()
+			if !cur.Indexing.Active && cur.Stats.Sources == 2 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	resp, err = http.Get(ts.URL + "/api/dirs")
+	if err != nil {
+		t.Fatalf("GET /api/dirs: %v", err)
+	}
+	var dirsPayload struct {
+		Dirs []kb.SyncDirInfo `json:"dirs"`
+	}
+	decErr = json.NewDecoder(resp.Body).Decode(&dirsPayload)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || decErr != nil || len(dirsPayload.Dirs) != 2 {
+		t.Fatalf("unexpected GET /api/dirs: status=%d err=%v payload=%+v", resp.StatusCode, decErr, dirsPayload)
+	}
+	gotDirs := map[string]bool{}
+	for _, d := range dirsPayload.Dirs {
+		gotDirs[d.Path] = true
+	}
+	if !gotDirs[filepath.Clean(fieldDir)] || !gotDirs[filepath.Clean(opsDir)] {
+		t.Fatalf("GET /api/dirs missing added folders: %+v", dirsPayload.Dirs)
+	}
+
+	resp, err = http.Get(ts.URL + "/api/sources")
+	if err != nil {
+		t.Fatalf("GET /api/sources: %v", err)
+	}
+	var listPayload struct {
+		Sources []store.SourceSummary `json:"sources"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listPayload)
+	_ = resp.Body.Close()
+	for _, s := range listPayload.Sources {
+		if s.Name == "custom.md" {
+			customID = s.ID
+		}
+	}
+	if customID == "" {
+		t.Fatalf("expected custom.md indexed from folder, got %+v", listPayload.Sources)
 	}
 
 	resp, err = http.Get(ts.URL + "/api/collections")
 	if err != nil {
 		t.Fatalf("GET /api/collections: %v", err)
 	}
-	colsBody, _ := io.ReadAll(resp.Body)
+	var colsPayload struct {
+		Collections []store.CollectionSummary `json:"collections"`
+	}
+	decErr = json.NewDecoder(resp.Body).Decode(&colsPayload)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(colsBody), `"ops"`) || !strings.Contains(string(colsBody), `"field"`) {
-		t.Fatalf("unexpected collections response: status=%d body=%q", resp.StatusCode, string(colsBody))
+	if resp.StatusCode != http.StatusOK || decErr != nil || len(colsPayload.Collections) != 2 {
+		t.Fatalf("unexpected collections response: status=%d err=%v payload=%+v", resp.StatusCode, decErr, colsPayload)
+	}
+	gotCols := map[string]bool{}
+	for _, c := range colsPayload.Collections {
+		gotCols[c.Name] = true
+	}
+	if !gotCols[filepath.Clean(fieldDir)] || !gotCols[filepath.Clean(opsDir)] {
+		t.Fatalf("GET /api/collections missing folder paths: %+v", colsPayload.Collections)
 	}
 
-	// Raw endpoint returns uploaded bytes.
-	resp, err = http.Get(ts.URL + "/api/sources/" + upPayload.Source.ID + "/raw")
+	// Raw endpoint serves disk file directly via http.ServeFile.
+	resp, err = http.Get(ts.URL + "/api/sources/" + customID + "/raw")
 	if err != nil {
 		t.Fatalf("GET raw: %v", err)
 	}
@@ -218,15 +294,23 @@ func TestServerRoutesAndSSE(t *testing.T) {
 		t.Fatalf("unexpected raw response: status=%d body=%q", resp.StatusCode, string(rawBody))
 	}
 
-	// Collection-scoped hybrid search endpoint.
-	resp, err = http.Post(ts.URL+"/api/search", "application/json", strings.NewReader(`{"query":"alert","collections":["ops"],"top_k":3}`))
+	// Directory-scoped hybrid search endpoint.
+	searchReqBody, _ := json.Marshal(map[string]any{
+		"query":       "note",
+		"collections": []string{opsDir},
+		"top_k":       3,
+	})
+	resp, err = http.Post(ts.URL+"/api/search", "application/json", strings.NewReader(string(searchReqBody)))
 	if err != nil {
 		t.Fatalf("POST /api/search: %v", err)
 	}
-	searchBody, _ := io.ReadAll(resp.Body)
+	var searchResp struct {
+		Hits []store.Hit `json:"hits"`
+	}
+	decErr = json.NewDecoder(resp.Body).Decode(&searchResp)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(searchBody), "alert.md") {
-		t.Fatalf("search unexpected: status=%d body=%q", resp.StatusCode, string(searchBody))
+	if resp.StatusCode != http.StatusOK || decErr != nil || len(searchResp.Hits) != 1 || searchResp.Hits[0].SourceName != "alert.md" {
+		t.Fatalf("search unexpected: status=%d err=%v hits=%+v", resp.StatusCode, decErr, searchResp.Hits)
 	}
 
 	// Hybrid & Agentic SSE chat endpoints.
@@ -257,6 +341,20 @@ func TestServerRoutesAndSSE(t *testing.T) {
 		!strings.Contains(string(cmpBytes), `"lane":"thinking"`) {
 		t.Fatalf("unexpected compare SSE body: %q", string(cmpBytes))
 	}
+
+	// Removing a UI folder with prune=true cleans indexed records while keeping files on disk.
+	reqRmDir, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/dirs?path="+url.QueryEscape(fieldDir)+"&prune=true", nil)
+	resp, err = http.DefaultClient.Do(reqRmDir)
+	if err != nil {
+		t.Fatalf("DELETE /api/dirs: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/dirs status=%d", resp.StatusCode)
+	}
+	if _, statErr := os.Stat(fieldFile); statErr != nil {
+		t.Fatalf("expected original file on disk preserved after DELETE /api/dirs: %v", statErr)
+	}
 }
 
 func TestServiceModeAuthProbesSyncAndNoLLM(t *testing.T) {
@@ -277,9 +375,8 @@ func TestServiceModeAuthProbesSyncAndNoLLM(t *testing.T) {
 		Ready:          ready.Load,
 	}, []kb.ServiceOption{
 		kb.WithSyncSources([]kb.SyncSourceSpec{{
-			Path:       syncDir,
-			Collection: "infra",
-			MaxDepth:   2,
+			Path:     syncDir,
+			MaxDepth: 2,
 		}}),
 	})
 
@@ -527,6 +624,7 @@ func TestServerPendingModelsReturns503AndTransitionsReady(t *testing.T) {
 	})
 
 	svc := kb.NewService(st, nil, nil, kb.WithPendingModels(true))
+	t.Cleanup(func() { _ = svc.Close() })
 	srv, err := New(svc)
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -583,12 +681,29 @@ func TestServerPendingModelsReturns503AndTransitionsReady(t *testing.T) {
 		}
 	}
 
+	// Adding a local folder succeeds even while models are still loading (indexing queued until ready).
+	pendDir := t.TempDir()
+	notePath := filepath.Join(pendDir, "note.md")
+	if writeErr := os.WriteFile(notePath, []byte("# Thermal\n\nThrottling starts at 85C."), 0o600); writeErr != nil {
+		t.Fatalf("WriteFile note.md: %v", writeErr)
+	}
+	addReq, _ := json.Marshal(map[string]string{"path": pendDir})
+	resp, err = http.Post(ts.URL+"/api/dirs", "application/json", strings.NewReader(string(addReq)))
+	if err != nil {
+		t.Fatalf("POST /api/dirs while loading: %v", err)
+	}
+	addBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || !strings.Contains(string(addBody), `"indexing":false`) {
+		t.Fatalf("expected 201 indexing:false while models loading, got status=%d body=%q", resp.StatusCode, string(addBody))
+	}
+
 	// Provision models dynamically and verify endpoints transition to ready.
 	svc.SetEmbedder(&stubEmbedder{})
 	svc.SetGenerator(&stubGenerator{})
 	svc.SetModelsReady()
-	if _, ingErr := svc.IngestText(ctx, "", "note.md", "text/markdown", "# Thermal\n\nThrottling starts at 85C."); ingErr != nil {
-		t.Fatalf("IngestText: %v", ingErr)
+	if _, syncErr := svc.SyncAll(ctx); syncErr != nil {
+		t.Fatalf("SyncAll after models ready: %v", syncErr)
 	}
 
 	resp, err = http.Get(ts.URL + "/api/status")

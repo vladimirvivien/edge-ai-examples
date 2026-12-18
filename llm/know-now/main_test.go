@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestSplitSubcommandAndDirParsing(t *testing.T) {
+func TestSplitSubcommand(t *testing.T) {
 	t.Parallel()
 
 	sub, rest := splitSubcommand(nil)
@@ -20,15 +20,6 @@ func TestSplitSubcommandAndDirParsing(t *testing.T) {
 	sub, rest = splitSubcommand([]string{"search", "-top-k", "3", "thermal"})
 	if sub != "search" || len(rest) != 3 {
 		t.Fatalf("explicit search subcommand: got %q %v", sub, rest)
-	}
-
-	col, p := parseDirFlag(`ops=C:\var\docs`, "default")
-	if col != "ops" || p != `C:\var\docs` {
-		t.Fatalf("parseDirFlag with collection: got col=%q path=%q", col, p)
-	}
-	col, p = parseDirFlag(`C:\var\docs`, "notes")
-	if col != "notes" || p != `C:\var\docs` {
-		t.Fatalf("parseDirFlag without collection: got col=%q path=%q", col, p)
 	}
 }
 
@@ -44,15 +35,15 @@ func TestConfigAndVisitedFlagPrecedence(t *testing.T) {
 		"addr": "127.0.0.1:9090",
 		"max_depth": 2,
 		"top_k": 7,
-		"sources": [{"path": "./docs", "collection": "eng"}]
+		"sources": [{"path": "./docs"}]
 	}`), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
 	// Unvisited defaults must NOT overwrite values from know-now.json, while visited -max-depth 0 overrides it.
-	cfg, _, _, _, err := parseSubcommand("serve", []string{"-config", cfgFile, "-max-depth", "0", "-dir", "ops=./runbooks"})
+	cfg, _, _, _, err := parseSubcommand("serve", []string{"-config", cfgFile, "-max-depth", "0", "-dir", "./runbooks"})
 	if err != nil {
-		t.Fatalf("parseSubcommand: %v", err)
+		t.Fatalf("parseSubcommand serve: %v", err)
 	}
 	if cfg.Addr != "127.0.0.1:9090" || cfg.TopK != 7 {
 		t.Fatalf("default flag values clobbered config file: addr=%q top_k=%d", cfg.Addr, cfg.TopK)
@@ -60,7 +51,16 @@ func TestConfigAndVisitedFlagPrecedence(t *testing.T) {
 	if cfg.MaxDepth != 0 {
 		t.Fatalf("explicit -max-depth 0 failed to override: got %d", cfg.MaxDepth)
 	}
-	if len(cfg.Sources) != 2 || cfg.Sources[1].Collection != "ops" {
+	if len(cfg.Sources) != 2 || cfg.Sources[1].Path != "./runbooks" {
 		t.Fatalf("expected appended -dir source, got %+v", cfg.Sources)
+	}
+
+	// Search -dir scopes retrieval without appending to cfg.Sources.
+	searchCfg, searchOv, pos, _, err := parseSubcommand("search", []string{"-config", cfgFile, "-dir", "./runbooks", "thermal"})
+	if err != nil {
+		t.Fatalf("parseSubcommand search: %v", err)
+	}
+	if len(searchCfg.Sources) != 1 || len(searchOv.dirs) != 1 || searchOv.dirs[0] != "./runbooks" || len(pos) != 1 || pos[0] != "thermal" {
+		t.Fatalf("unexpected search parse result: sources=%+v dirs=%+v pos=%v", searchCfg.Sources, searchOv.dirs, pos)
 	}
 }

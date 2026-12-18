@@ -2,7 +2,6 @@ package kb
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
@@ -88,9 +87,8 @@ func TestSyncDirDepthLimitsIgnoresAndGlobs(t *testing.T) {
 	// Depth 0 only scans root files.
 	svc0, _ := newTestKBWithCounter(t, false)
 	rep0, err := svc0.SyncDir(ctx, SyncSourceSpec{
-		Path:       root,
-		Collection: "ops",
-		MaxDepth:   0,
+		Path:     root,
+		MaxDepth: 0,
 	})
 	if err != nil {
 		t.Fatalf("SyncDir depth=0: %v", err)
@@ -103,7 +101,6 @@ func TestSyncDirDepthLimitsIgnoresAndGlobs(t *testing.T) {
 	svc1, emb1 := newTestKBWithCounter(t, false)
 	spec := SyncSourceSpec{
 		Path:         root,
-		Collection:   "infra",
 		Exclude:      []string{"*.log"},
 		MaxDepth:     1,
 		MaxFileBytes: 1024,
@@ -148,10 +145,9 @@ func TestSyncDirDepthLimitsIgnoresAndGlobs(t *testing.T) {
 	// Unlimited depth with Include glob picks up depth 3 Markdown when LLM enabled.
 	svcUnlim, _ := newTestKBWithCounter(t, true)
 	repUnlim, err := svcUnlim.SyncDir(ctx, SyncSourceSpec{
-		Path:       root,
-		Collection: "deep",
-		Include:    []string{"*.md"},
-		MaxDepth:   -1,
+		Path:     root,
+		Include:  []string{"*.md"},
+		MaxDepth: -1,
 	})
 	if err != nil {
 		t.Fatalf("SyncDir unlimited: %v", err)
@@ -216,8 +212,7 @@ func TestSyncDirReportsLiveIndexingStatus(t *testing.T) {
 	doneCh := make(chan syncOutcome, 1)
 	go func() {
 		rep, syncErr := svc.SyncDir(ctx, SyncSourceSpec{
-			Path:       root,
-			Collection: "docs",
+			Path: root,
 		})
 		doneCh <- syncOutcome{rep: rep, err: syncErr}
 	}()
@@ -234,7 +229,7 @@ func TestSyncDirReportsLiveIndexingStatus(t *testing.T) {
 		close(emb.release)
 		t.Fatalf("Status during active sync: %v", err)
 	}
-	if !stLive.Indexing.Active || stLive.Indexing.Total != 2 || stLive.Indexing.Collection != "docs" || stLive.Indexing.CurrentPath == "" {
+	if !stLive.Indexing.Active || stLive.Indexing.Total != 2 || stLive.Indexing.CurrentPath == "" {
 		close(emb.release)
 		t.Fatalf("unexpected active indexing status: %+v", stLive.Indexing)
 	}
@@ -273,47 +268,52 @@ func TestSearchOnlyAndCollections(t *testing.T) {
 		t.Fatalf("unexpected search-only Status: %+v err=%v", st, err)
 	}
 
-	// AskStream, CompareStream, and IngestAudio reject cleanly with ErrLLMDisabled.
+	// AskStream, CompareStream, and audio IngestFile reject cleanly with ErrLLMDisabled.
 	if _, askErr := svc.AskStream(ctx, AskRequest{Question: "hello"}, nil); !errors.Is(askErr, ErrLLMDisabled) {
 		t.Fatalf("expected ErrLLMDisabled on AskStream, got %v", askErr)
 	}
 	if cmpErr := svc.CompareStream(ctx, AskRequest{Question: "hello"}, nil); !errors.Is(cmpErr, ErrLLMDisabled) {
 		t.Fatalf("expected ErrLLMDisabled on CompareStream, got %v", cmpErr)
 	}
-	if _, audErr := svc.IngestAudio(ctx, "", "a.wav", "audio/wav", []byte("RIFF")); !errors.Is(audErr, ErrLLMDisabled) {
-		t.Fatalf("expected ErrLLMDisabled on IngestAudio, got %v", audErr)
+	tmpDir := t.TempDir()
+	audioPath := filepath.Join(tmpDir, "a.wav")
+	if writeErr := os.WriteFile(audioPath, []byte("RIFF"), 0o600); writeErr != nil {
+		t.Fatalf("WriteFile audio: %v", writeErr)
+	}
+	if _, audErr := svc.IngestFile(ctx, audioPath, IngestMeta{}); !errors.Is(audErr, ErrLLMDisabled) {
+		t.Fatalf("expected ErrLLMDisabled on audio IngestFile, got %v", audErr)
 	}
 
-	// UpsertDirect ingests into separate collections and supports base64 binary images.
-	if _, upErr := svc.UpsertDirect(ctx, UpsertRequest{
-		Name:       "runbook.md",
-		Path:       "ops/runbook.md",
-		Collection: "ops",
-		Content:    "# Kestrel Runbook\n\nThermal throttling threshold is 85C.",
-	}); upErr != nil {
-		t.Fatalf("UpsertDirect ops: %v", upErr)
+	// SyncDir indexes files from disk using each directory path as its collection.
+	opsDir := filepath.Join(tmpDir, "ops")
+	engDir := filepath.Join(tmpDir, "eng")
+	writeFileTree(t, opsDir, map[string]string{
+		"runbook.md": "# Kestrel Runbook\n\nThermal throttling threshold is 85C.",
+	})
+	writeFileTree(t, engDir, map[string]string{
+		"arch.png": "PNGDATA",
+	})
+	if _, syncErr := svc.SyncDir(ctx, SyncSourceSpec{Path: opsDir}); syncErr != nil {
+		t.Fatalf("SyncDir ops: %v", syncErr)
 	}
-	if _, upErr := svc.UpsertDirect(ctx, UpsertRequest{
-		Name:          "arch.png",
-		Path:          "eng/arch.png",
-		Collection:    "eng",
-		ContentBase64: base64.StdEncoding.EncodeToString([]byte("PNGDATA")),
-		Caption:       "Architecture topology diagram showing thermal telemetry path.",
-	}); upErr != nil {
-		t.Fatalf("UpsertDirect eng image: %v", upErr)
+	if _, syncErr := svc.SyncDir(ctx, SyncSourceSpec{Path: engDir}); syncErr != nil {
+		t.Fatalf("SyncDir eng: %v", syncErr)
 	}
+
+	cleanOps := filepath.Clean(opsDir)
+	cleanEng := filepath.Clean(engDir)
 
 	opsHits, err := svc.Search(ctx, SearchRequest{
 		Query:       "thermal",
-		Collections: []string{"ops"},
+		Collections: []string{opsDir},
 		TopK:        5,
 	})
-	if err != nil || len(opsHits) != 1 || opsHits[0].Collection != "ops" {
-		t.Fatalf("collection-scoped Search unexpected: hits=%+v err=%v", opsHits, err)
+	if err != nil || len(opsHits) != 1 || opsHits[0].Collection != cleanOps {
+		t.Fatalf("directory-scoped Search unexpected: hits=%+v err=%v", opsHits, err)
 	}
 
 	cols, err := svc.ListCollections(ctx)
-	if err != nil || len(cols) != 2 || cols[0].Name != "eng" || cols[1].Name != "ops" {
+	if err != nil || len(cols) != 2 || cols[0].Name != cleanEng || cols[1].Name != cleanOps {
 		t.Fatalf("ListCollections unexpected: %+v err=%v", cols, err)
 	}
 }

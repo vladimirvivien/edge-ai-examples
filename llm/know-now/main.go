@@ -79,7 +79,6 @@ type cliOverrides struct {
 	dim            int
 	visualBudget   int
 	dirs           stringListFlag
-	collections    stringListFlag
 	mode           string
 	thinking       bool
 	thinkingBudget int
@@ -182,7 +181,6 @@ func parseSubcommand(subcmd string, args []string) (config.Config, cliOverrides,
 	fs.IntVar(&ov.maxTokens, "max-tokens", defaults.MaxTokens, "total engine KV cache token budget")
 	fs.StringVar(&ov.cacheDir, "cache-dir", "", "optional directory for compiled shader/XNNPACK caches")
 	fs.StringVar(&ov.logLevel, "loglevel", defaults.LogLevel, "LiteRT-LM log severity floor (verbose | debug | info | warning | error | fatal | quiet)")
-	fs.Var(&ov.collections, "collection", "collection name for -dir fallback or query scoping (repeatable or comma-separated)")
 
 	if subcmd == "serve" || subcmd == "index" || subcmd == "ask" {
 		fs.StringVar(&ov.modelPath, "model", "", "path to generative .litertlm model file")
@@ -191,7 +189,7 @@ func parseSubcommand(subcmd string, args []string) (config.Config, cliOverrides,
 		fs.IntVar(&ov.maxQueueDepth, "max-queue-depth", defaults.MaxQueueDepth, "max queued callers per model engine before HTTP 429 (0 = unlimited)")
 	}
 	if subcmd == "serve" || subcmd == "index" {
-		fs.Var(&ov.dirs, "dir", "directory or [collection=]path to index or sync (repeatable)")
+		fs.Var(&ov.dirs, "dir", "directory path to index or sync (repeatable)")
 		fs.IntVar(&ov.maxDepth, "max-depth", defaults.MaxDepth, "max subdirectory recursion depth (0 = root files only, -1 = unlimited)")
 		fs.BoolVar(&ov.prune, "prune", false, "remove indexed file entries whose source files were deleted")
 	}
@@ -204,6 +202,7 @@ func parseSubcommand(subcmd string, args []string) (config.Config, cliOverrides,
 		fs.StringVar(&ov.logFormat, "log-format", defaults.LogFormat, "structured server log format (text | json)")
 	}
 	if subcmd == "search" || subcmd == "ask" {
+		fs.Var(&ov.dirs, "dir", "limit search scope to an indexed directory path (repeatable)")
 		fs.IntVar(&ov.topK, "top-k", defaults.TopK, "maximum ranked passages to return")
 		fs.Float64Var(&ov.alpha, "alpha", defaults.Alpha, "hybrid balance [0..1] (0 = BM25 only, 1 = cosine only)")
 		fs.IntVar(&ov.dim, "dim", defaults.Dim, "Matryoshka embedding truncation dimension (0 = full)")
@@ -233,7 +232,7 @@ func parseSubcommand(subcmd string, args []string) (config.Config, cliOverrides,
 		return config.Config{}, cliOverrides{}, nil, nil, err
 	}
 
-	applyVisitedFlags(&cfg, &ov, visited)
+	applyVisitedFlags(subcmd, &cfg, &ov, visited)
 	if valErr := cfg.Validate(); valErr != nil {
 		return config.Config{}, cliOverrides{}, nil, nil, valErr
 	}
@@ -241,7 +240,7 @@ func parseSubcommand(subcmd string, args []string) (config.Config, cliOverrides,
 	return cfg, ov, fs.Args(), visited, nil
 }
 
-func applyVisitedFlags(cfg *config.Config, ov *cliOverrides, visited map[string]bool) {
+func applyVisitedFlags(subcmd string, cfg *config.Config, ov *cliOverrides, visited map[string]bool) {
 	if visited["addr"] {
 		cfg.Addr = ov.addr
 	}
@@ -324,49 +323,17 @@ func applyVisitedFlags(cfg *config.Config, ov *cliOverrides, visited map[string]
 		cfg.VisualTokenBudget = ov.visualBudget
 	}
 
-	cols := expandCollections(ov.collections)
-	defaultCol := "default"
-	if len(cols) > 0 {
-		defaultCol = cols[0]
-	}
-	for _, rawDir := range ov.dirs {
-		col, path := parseDirFlag(rawDir, defaultCol)
-		cfg.Sources = append(cfg.Sources, config.SourceConfig{
-			Path:       path,
-			Collection: col,
-		})
-	}
-}
-
-func parseDirFlag(raw, fallbackCollection string) (collection, path string) {
-	trimmed := strings.TrimSpace(raw)
-	if col, p, ok := strings.Cut(trimmed, "="); ok && strings.TrimSpace(p) != "" {
-		c := strings.TrimSpace(col)
-		if c == "" {
-			c = fallbackCollection
-		}
-		return c, strings.TrimSpace(p)
-	}
-	return fallbackCollection, trimmed
-}
-
-func expandCollections(vals []string) []string {
-	var out []string
-	seen := make(map[string]struct{})
-	for _, raw := range vals {
-		for part := range strings.SplitSeq(raw, ",") {
-			col := strings.TrimSpace(part)
-			if col == "" {
+	if subcmd == "serve" || subcmd == "index" {
+		for _, rawDir := range ov.dirs {
+			trimmed := strings.TrimSpace(rawDir)
+			if trimmed == "" {
 				continue
 			}
-			if _, ok := seen[col]; ok {
-				continue
-			}
-			seen[col] = struct{}{}
-			out = append(out, col)
+			cfg.Sources = append(cfg.Sources, config.SourceConfig{
+				Path: trimmed,
+			})
 		}
 	}
-	return out
 }
 
 func buildSyncSpecs(cfg config.Config) []kb.SyncSourceSpec {
@@ -387,13 +354,8 @@ func buildSyncSpecs(cfg config.Config) []kb.SyncSourceSpec {
 		if src.Prune != nil {
 			prune = *src.Prune
 		}
-		col := strings.TrimSpace(src.Collection)
-		if col == "" {
-			col = "default"
-		}
 		specs = append(specs, kb.SyncSourceSpec{
 			Path:         filepath.Clean(src.Path),
-			Collection:   col,
 			Include:      src.Include,
 			Exclude:      src.Exclude,
 			MaxDepth:     depth,
@@ -417,7 +379,7 @@ func runServe(ctx context.Context, cfg config.Config) error {
 	defer func() { _ = st.Close() }()
 
 	svc := newKBService(st, nil, nil, cfg, syncSpecs, kb.WithPendingModels(needLLM))
-	defer func() { _ = svc.CloseModels() }()
+	defer func() { _ = svc.Close() }()
 
 	syncCtx, cancelSync := context.WithCancel(ctx)
 	var bgWG sync.WaitGroup
@@ -479,23 +441,22 @@ func runServe(ctx context.Context, cfg config.Config) error {
 			return
 		}
 
-		if len(syncSpecs) == 0 {
-			ready.Store(true)
-			return
-		}
-
-		logger.Info("background directory sync started", "sources", len(syncSpecs))
-		reports, syncErr := svc.SyncAll(syncCtx)
-		if syncErr != nil {
-			if errors.Is(syncErr, context.Canceled) {
-				return
+		if count := svc.SyncSourceCount(); count > 0 {
+			logger.Info("background directory sync started", "sources", count)
+			reports, syncErr := svc.SyncAll(syncCtx)
+			if syncErr != nil {
+				if errors.Is(syncErr, context.Canceled) {
+					return
+				}
+				logger.Warn("initial directory sync failed", "error", syncErr)
+			} else {
+				for _, rep := range reports {
+					logger.Info("initial sync", "path", rep.Path,
+						"indexed", rep.Indexed, "updated", rep.Updated, "unchanged", rep.Unchanged, "pruned", rep.Pruned)
+				}
+				ready.Store(true)
 			}
-			logger.Warn("initial directory sync failed", "error", syncErr)
 		} else {
-			for _, rep := range reports {
-				logger.Info("initial sync", "path", rep.Path, "collection", rep.Collection,
-					"indexed", rep.Indexed, "updated", rep.Updated, "unchanged", rep.Unchanged, "pruned", rep.Pruned)
-			}
 			ready.Store(true)
 		}
 
@@ -509,6 +470,9 @@ func runServe(ctx context.Context, cfg config.Config) error {
 			case <-syncCtx.Done():
 				return
 			case <-ticker.C:
+				if svc.SyncSourceCount() == 0 {
+					continue
+				}
 				periodicReports, periodicErr := svc.SyncAll(syncCtx)
 				if periodicErr != nil {
 					if errors.Is(periodicErr, context.Canceled) {
@@ -518,7 +482,7 @@ func runServe(ctx context.Context, cfg config.Config) error {
 					continue
 				}
 				for _, rep := range periodicReports {
-					logger.Info("periodic sync", "path", rep.Path, "collection", rep.Collection,
+					logger.Info("periodic sync", "path", rep.Path,
 						"indexed", rep.Indexed, "updated", rep.Updated, "unchanged", rep.Unchanged, "pruned", rep.Pruned)
 				}
 				ready.Store(true)
@@ -568,8 +532,8 @@ func runIndex(ctx context.Context, cfg config.Config, jsonOut bool) error {
 	}
 
 	for _, rep := range reports {
-		fmt.Printf("%s (collection=%s): scanned=%d indexed=%d updated=%d unchanged=%d pruned=%d skipped_depth=%d skipped_audio=%d skipped_video=%d skipped_large=%d\n",
-			rep.Path, rep.Collection, rep.Scanned, rep.Indexed, rep.Updated, rep.Unchanged,
+		fmt.Printf("%s: scanned=%d indexed=%d updated=%d unchanged=%d pruned=%d skipped_depth=%d skipped_audio=%d skipped_video=%d skipped_large=%d\n",
+			rep.Path, rep.Scanned, rep.Indexed, rep.Updated, rep.Unchanged,
 			rep.Pruned, rep.SkippedDepth, rep.SkippedAudio, rep.SkippedVideo, rep.SkippedLarge)
 	}
 	return nil
@@ -598,7 +562,7 @@ func runSearch(ctx context.Context, cfg config.Config, ov cliOverrides, visited 
 	}
 	hits, err := svc.Search(ctx, kb.SearchRequest{
 		Query:       query,
-		Collections: expandCollections(ov.collections),
+		Collections: []string(ov.dirs),
 		TopK:        cfg.TopK,
 		Alpha:       alphaPtr,
 		Dim:         cfg.Dim,
@@ -623,8 +587,12 @@ func runSearch(ctx context.Context, cfg config.Config, ov cliOverrides, visited 
 		if h.SourcePath != "" {
 			loc = h.SourcePath
 		}
+		colLabel := filepath.Base(h.Collection)
+		if colLabel == "" || colLabel == "." {
+			colLabel = h.Collection
+		}
 		fmt.Printf("[%d] score=%.4f cos=%.3f [%s] %s (%s)\n",
-			i+1, h.Score, h.Cosine, h.Collection, h.Heading, loc)
+			i+1, h.Score, h.Cosine, colLabel, h.Heading, loc)
 		fmt.Printf("    %s\n\n", singleLinePreview(h.Content, 180))
 	}
 	return nil
@@ -674,7 +642,7 @@ func runAsk(ctx context.Context, cfg config.Config, ov cliOverrides, visited map
 		Mode:              ov.mode,
 		Thinking:          ov.thinking,
 		ThinkingBudget:    ov.thinkingBudget,
-		Collections:       expandCollections(ov.collections),
+		Collections:       []string(ov.dirs),
 		TopK:              cfg.TopK,
 		Alpha:             alphaPtr,
 		Dim:               cfg.Dim,
@@ -823,6 +791,7 @@ func newKBService(st *store.Store, emb engine.Embedder, gen engine.Generator, cf
 		kb.WithChunkOptions(chunk.Options{MaxChars: cfg.ChunkSize, OverlapChars: cfg.ChunkOverlap}),
 		kb.WithRetrievalDefaults(cfg.TopK, cfg.Alpha, cfg.Dim, cfg.VisualTokenBudget),
 		kb.WithSyncSources(specs),
+		kb.WithSyncDefaults(cfg.MaxDepth, cfg.MaxFileBytes, cfg.PruneMissing),
 	}
 	opts = append(opts, extraOpts...)
 	return kb.NewService(st, emb, gen, opts...)

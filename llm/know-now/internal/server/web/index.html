@@ -43,16 +43,20 @@
         <h2>Sources</h2>
       </div>
 
-      <div class="dropzone" id="dropzone" tabindex="0">
-        <input type="file" id="fileInput" multiple accept=".md,.markdown,.txt,.json,.yaml,.yml,.csv,.log,.go,.sql,.toml,.sh,.py,.ts,.js,.xml,.ini,.conf,.png,.jpg,.jpeg,.webp,.gif,.wav,.mp3,.ogg,.flac,.m4a,.aac,.mp4,.mov,.mkv,.webm" hidden>
-        <div class="dropzone-title">Drop files or click to ingest</div>
-        <div class="dropzone-sub">Markdown / Text · PNG / JPEG · WAV / MP3 · MP4 / MOV</div>
-      </div>
+      <form class="dir-form" id="dirForm">
+        <label class="dir-form-label" for="dirPathInput">Local folders</label>
+        <div class="dir-form-row">
+          <input type="text" id="dirPathInput" class="dir-input" placeholder="Folder path (e.g. . or ~/docs)" autocomplete="off" required>
+          <button type="submit" class="btn btn-sm btn-primary" id="btnAddDir">Add</button>
+        </div>
+      </form>
+
+      <ul class="dir-list hidden" id="dirList"></ul>
 
       <div class="collection-bar">
-        <label for="collectionFilter">Collection</label>
+        <label for="collectionFilter">Folder</label>
         <select id="collectionFilter" class="collection-select">
-          <option value="">All collections</option>
+          <option value="">All folders</option>
         </select>
       </div>
 
@@ -108,7 +112,7 @@
         <div class="empty-state" id="emptyState">
           <h3>Ask your local files</h3>
           <p>
-            Drop files on the left or choose a prompt below to get started. Everything stays on your machine.
+            Add a local folder on the left or choose a prompt below to get started. Everything stays on your machine.
           </p>
           <div class="starter-chips">
             <button type="button" class="chip" data-prompt="Summarize the main topics covered in these files.">Summarize my files</button>

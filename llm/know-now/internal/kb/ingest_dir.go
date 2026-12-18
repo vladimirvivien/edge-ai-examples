@@ -7,17 +7,26 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/vladimirvivien/edge-ai-examples/llm/know-now/internal/store"
 )
 
-const defaultMaxFileBytes = int64(25 << 20)
+const (
+	defaultMaxFileBytes = int64(25 << 20)
+	defaultMaxDirDepth  = 8
+)
+
+// SyncDirInfo describes a configured or UI-added local directory synced by know-now.
+type SyncDirInfo struct {
+	Path       string `json:"path"`
+	FromConfig bool   `json:"from_config"`
+}
 
 // SyncSourceSpec configures incremental stdlib WalkDir synchronization for one directory or file.
 type SyncSourceSpec struct {
 	Path         string
-	Collection   string
 	Include      []string
 	Exclude      []string
 	MaxDepth     int // <0 unlimited, 0 = root directory files only, >0 max subdirectory depth
@@ -28,7 +37,6 @@ type SyncSourceSpec struct {
 // SyncReport summarizes files scanned, updated, skipped, and pruned for one source.
 type SyncReport struct {
 	Path         string `json:"path"`
-	Collection   string `json:"collection"`
 	Scanned      int    `json:"scanned"`
 	Indexed      int    `json:"indexed"`
 	Updated      int    `json:"updated"`
@@ -114,9 +122,9 @@ func containsKindFiles(specs []SyncSourceSpec, targetKind string) bool {
 
 // IngestFile reads and indexes a local file at path with explicit provenance metadata.
 func (s *Service) IngestFile(ctx context.Context, path string, meta IngestMeta) (store.SourceSummary, error) {
-	absPath, err := filepath.Abs(path)
+	absPath, err := normalizeSyncPath(path)
 	if err != nil {
-		return store.SourceSummary{}, fmt.Errorf("kb: resolve file %q: %w", path, err)
+		return store.SourceSummary{}, err
 	}
 	kind, mime, ok := ClassifyFile(absPath)
 	if !ok {
@@ -127,10 +135,13 @@ func (s *Service) IngestFile(ctx context.Context, path string, meta IngestMeta) 
 		meta.Origin = "file"
 	}
 	if meta.SourcePath == "" {
-		meta.SourcePath = filepath.Clean(absPath)
+		meta.SourcePath = absPath
 	}
 	if meta.ID == "" {
 		meta.ID = pathSourceID(meta.SourcePath)
+	}
+	if strings.TrimSpace(meta.Collection) == "" {
+		meta.Collection = filepath.Dir(absPath)
 	}
 
 	if kind == "video" {
@@ -167,9 +178,224 @@ func (s *Service) IngestFile(ctx context.Context, path string, meta IngestMeta) 
 	return s.ingestByKind(ctx, filepath.Base(absPath), kind, mime, data, meta)
 }
 
-// SyncAll runs SyncDir sequentially across all configured SyncSources.
+func normalizeSyncPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("kb: directory path is empty")
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("kb: resolve home directory: %w", err)
+		}
+		rest := strings.TrimPrefix(trimmed[1:], "/")
+		rest = strings.TrimPrefix(rest, `\`)
+		if rest == "" {
+			trimmed = home
+		} else {
+			trimmed = filepath.Join(home, rest)
+		}
+	}
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("kb: resolve directory %q: %w", raw, err)
+	}
+	return filepath.Clean(absPath), nil
+}
+
+func sameSyncPath(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func syncPathKey(p string) string {
+	c := filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(c)
+	}
+	return c
+}
+
+func (s *Service) newUISyncSpec(absPath string) SyncSourceSpec {
+	return SyncSourceSpec{
+		Path:         filepath.Clean(absPath),
+		MaxDepth:     s.defaultMaxDepth,
+		MaxFileBytes: s.defaultMaxFileBytes,
+		Prune:        s.defaultPrune,
+	}
+}
+
+func (s *Service) snapshotSyncSpecs() []SyncSourceSpec {
+	s.syncSourcesMu.RLock()
+	defer s.syncSourcesMu.RUnlock()
+
+	seen := make(map[string]struct{}, len(s.syncSources)+len(s.uiSyncSources))
+	out := make([]SyncSourceSpec, 0, len(s.syncSources)+len(s.uiSyncSources))
+	for _, spec := range s.syncSources {
+		key := syncPathKey(spec.Path)
+		seen[key] = struct{}{}
+		out = append(out, spec)
+	}
+	for _, spec := range s.uiSyncSources {
+		key := syncPathKey(spec.Path)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, spec)
+	}
+	return out
+}
+
+// ListSyncDirs returns configured and UI-added local directories synced by know-now.
+func (s *Service) ListSyncDirs() []SyncDirInfo {
+	s.syncSourcesMu.RLock()
+	defer s.syncSourcesMu.RUnlock()
+
+	seen := make(map[string]struct{}, len(s.syncSources)+len(s.uiSyncSources))
+	out := make([]SyncDirInfo, 0, len(s.syncSources)+len(s.uiSyncSources))
+	for _, spec := range s.syncSources {
+		key := syncPathKey(spec.Path)
+		seen[key] = struct{}{}
+		out = append(out, SyncDirInfo{
+			Path:       spec.Path,
+			FromConfig: true,
+		})
+	}
+	for _, spec := range s.uiSyncSources {
+		key := syncPathKey(spec.Path)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, SyncDirInfo{
+			Path:       spec.Path,
+			FromConfig: false,
+		})
+	}
+	return out
+}
+
+// SyncSourceCount returns the total number of configured and UI-added directories.
+func (s *Service) SyncSourceCount() int {
+	return len(s.snapshotSyncSpecs())
+}
+
+// AddSyncDir validates a local directory, persists it in SQLite, and triggers background
+// indexing immediately if runtime models are loaded.
+func (s *Service) AddSyncDir(ctx context.Context, rawPath string) (info SyncDirInfo, indexingStarted bool, err error) {
+	absPath, err := normalizeSyncPath(rawPath)
+	if err != nil {
+		return SyncDirInfo{}, false, err
+	}
+	fi, statErr := os.Stat(absPath)
+	if statErr != nil {
+		return SyncDirInfo{}, false, fmt.Errorf("kb: directory %q: %w", absPath, statErr)
+	}
+	if !fi.IsDir() {
+		return SyncDirInfo{}, false, fmt.Errorf("kb: %q is not a directory", absPath)
+	}
+
+	if _, upErr := s.store.UpsertSyncDir(ctx, absPath); upErr != nil {
+		return SyncDirInfo{}, false, upErr
+	}
+
+	spec := s.newUISyncSpec(absPath)
+	fromConfig := false
+	modelsReady := true
+	if _, embErr := s.getEmbedder(); embErr != nil {
+		modelsReady = false
+	} else if s.HasLLM() {
+		if _, genErr := s.getGenerator(); genErr != nil {
+			modelsReady = false
+		}
+	}
+
+	s.syncSourcesMu.Lock()
+	for _, cfgSpec := range s.syncSources {
+		if sameSyncPath(cfgSpec.Path, absPath) {
+			fromConfig = true
+			spec = cfgSpec
+			break
+		}
+	}
+	if !fromConfig {
+		replaced := false
+		for i, cur := range s.uiSyncSources {
+			if sameSyncPath(cur.Path, absPath) {
+				s.uiSyncSources[i] = spec
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			s.uiSyncSources = append(s.uiSyncSources, spec)
+		}
+	}
+	if modelsReady && !s.closing {
+		indexingStarted = true
+		s.bgWG.Go(func() {
+			_, _ = s.SyncDir(s.bgCtx, spec)
+		})
+	}
+	s.syncSourcesMu.Unlock()
+
+	return SyncDirInfo{
+		Path:       absPath,
+		FromConfig: fromConfig,
+	}, indexingStarted, nil
+}
+
+// RemoveSyncDir removes a UI-added local directory and optionally deletes its indexed
+// records from SQLite without deleting files on disk.
+func (s *Service) RemoveSyncDir(ctx context.Context, rawPath string, pruneSources bool) error {
+	absPath, err := normalizeSyncPath(rawPath)
+	if err != nil {
+		return err
+	}
+
+	s.syncSourcesMu.Lock()
+	for _, cfgSpec := range s.syncSources {
+		if sameSyncPath(cfgSpec.Path, absPath) {
+			s.syncSourcesMu.Unlock()
+			return ErrConfiguredSyncDir
+		}
+	}
+	filtered := s.uiSyncSources[:0]
+	for _, cur := range s.uiSyncSources {
+		if !sameSyncPath(cur.Path, absPath) {
+			filtered = append(filtered, cur)
+		}
+	}
+	s.uiSyncSources = filtered
+	s.syncSourcesMu.Unlock()
+
+	if delErr := s.store.DeleteSyncDir(ctx, absPath); delErr != nil {
+		return delErr
+	}
+
+	if pruneSources {
+		existing, listErr := s.store.ListSourcesByOriginPrefix(ctx, "file", absPath)
+		if listErr != nil {
+			return listErr
+		}
+		for _, item := range existing {
+			if srcDelErr := s.store.DeleteSource(ctx, item.ID); srcDelErr != nil {
+				return srcDelErr
+			}
+		}
+	}
+	return nil
+}
+
+// SyncAll runs SyncDir sequentially across all configured and UI-added directories.
 func (s *Service) SyncAll(ctx context.Context) ([]SyncReport, error) {
-	if len(s.syncSources) == 0 {
+	specs := s.snapshotSyncSpecs()
+	if len(specs) == 0 {
 		return nil, nil
 	}
 	if _, err := s.getEmbedder(); err != nil {
@@ -183,16 +409,16 @@ func (s *Service) SyncAll(ctx context.Context) ([]SyncReport, error) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
-	s.beginIndexOp(true, "", "")
+	s.beginIndexOp(true, "")
 	var syncErr error
 	defer func() {
 		s.endIndexOp(syncErr)
 	}()
 
-	s.setIndexTotal(countSyncFiles(ctx, s.syncSources))
+	s.setIndexTotal(countSyncFiles(ctx, specs))
 
-	reports := make([]SyncReport, 0, len(s.syncSources))
-	for _, spec := range s.syncSources {
+	reports := make([]SyncReport, 0, len(specs))
+	for _, spec := range specs {
 		rep, err := s.syncDirLocked(ctx, spec)
 		if err != nil {
 			syncErr = err
@@ -217,7 +443,7 @@ func (s *Service) SyncDir(ctx context.Context, spec SyncSourceSpec) (SyncReport,
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
-	s.beginIndexOp(true, strings.TrimSpace(spec.Collection), "")
+	s.beginIndexOp(true, "")
 	var syncErr error
 	defer func() {
 		s.endIndexOp(syncErr)
@@ -252,24 +478,27 @@ func (s *Service) syncDirLocked(ctx context.Context, spec SyncSourceSpec) (SyncR
 	if strings.TrimSpace(spec.Path) == "" {
 		return SyncReport{}, fmt.Errorf("kb: sync source path is empty")
 	}
-	absRoot, err := filepath.Abs(spec.Path)
+	absRoot, err := normalizeSyncPath(spec.Path)
 	if err != nil {
-		return SyncReport{}, fmt.Errorf("kb: resolve sync path %q: %w", spec.Path, err)
+		return SyncReport{}, err
 	}
-	collection := strings.TrimSpace(spec.Collection)
-	if collection == "" {
-		collection = "default"
+	fi, statErr := os.Stat(absRoot)
+	if statErr != nil {
+		return SyncReport{}, fmt.Errorf("kb: stat sync path %q: %w", absRoot, statErr)
+	}
+	collection := absRoot
+	if !fi.IsDir() {
+		collection = filepath.Dir(absRoot)
 	}
 
 	report := SyncReport{
-		Path:       filepath.Clean(absRoot),
-		Collection: collection,
+		Path: absRoot,
 	}
 
 	seen := make(map[string]struct{})
 	err = walkSourceFiles(ctx, spec, &report, func(w walkedFile) error {
 		seen[w.absPath] = struct{}{}
-		s.setIndexCurrent(collection, w.rel)
+		s.setIndexCurrent(w.rel)
 
 		if w.kind == "audio" {
 			if _, genErr := s.getGenerator(); genErr != nil {
@@ -401,9 +630,9 @@ type walkedFile struct {
 }
 
 func walkSourceFiles(ctx context.Context, spec SyncSourceSpec, report *SyncReport, fn func(walkedFile) error) error {
-	absRoot, err := filepath.Abs(spec.Path)
+	absRoot, err := normalizeSyncPath(spec.Path)
 	if err != nil {
-		return fmt.Errorf("kb: resolve sync path %q: %w", spec.Path, err)
+		return err
 	}
 	if _, statErr := os.Stat(absRoot); statErr != nil {
 		return fmt.Errorf("kb: stat sync path %q: %w", absRoot, statErr)

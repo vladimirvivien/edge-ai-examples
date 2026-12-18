@@ -282,7 +282,7 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(content, heading, content='chunks', c
 	defer func() { _ = st.Close() }()
 
 	items, err := st.ListSources(context.Background())
-	if err != nil || len(items) != 1 || items[0].Collection != "default" || items[0].Origin != "upload" {
+	if err != nil || len(items) != 1 || items[0].Collection != "default" || items[0].Origin != "file" {
 		t.Fatalf("migrated sources unexpected: %+v err=%v", items, err)
 	}
 }
@@ -363,7 +363,7 @@ func TestProvenanceCollectionsAndPathPrefix(t *testing.T) {
 		Origin:      "file",
 		SourcePath:  filepath.Join(rootDir, "runbook.md"),
 		ContentHash: "hash-aaa",
-		Collection:  "ops",
+		Collection:  rootDir,
 		Chunks: []ChunkInput{
 			{Index: 0, Heading: "Runbook", Content: "Restart Kestrel daemon on overheat.", Embedding: []float32{0.9, 0.1}},
 		},
@@ -380,17 +380,17 @@ func TestProvenanceCollectionsAndPathPrefix(t *testing.T) {
 		Origin:      "file",
 		SourcePath:  filepath.Join(siblingDir, "other.md"),
 		ContentHash: "hash-bbb",
-		Collection:  "personal",
+		Collection:  siblingDir,
 		Chunks: []ChunkInput{
 			{Index: 0, Heading: "Other", Content: "Restart personal laptop backup daemon.", Embedding: []float32{0.85, 0.15}},
 		},
 	})
 	if err != nil {
-		t.Fatalf("UpsertSource personal: %v", err)
+		t.Fatalf("UpsertSource sibling: %v", err)
 	}
 
 	got, err := st.GetSourceByPath(ctx, filepath.Join(rootDir, "runbook.md"))
-	if err != nil || got.ContentHash != "hash-aaa" || got.Collection != "ops" {
+	if err != nil || got.ContentHash != "hash-aaa" || got.Collection != rootDir {
 		t.Fatalf("GetSourceByPath unexpected: %+v err=%v", got, err)
 	}
 	if _, missErr := st.GetSourceByPath(ctx, filepath.Join(rootDir, "missing.md")); !errors.Is(missErr, ErrNotFound) {
@@ -404,18 +404,52 @@ func TestProvenanceCollectionsAndPathPrefix(t *testing.T) {
 	}
 
 	cols, err := st.ListCollections(ctx)
-	if err != nil || len(cols) != 2 || cols[0].Name != "ops" || cols[1].Name != "personal" {
+	if err != nil || len(cols) != 2 || cols[0].Name != rootDir || cols[1].Name != siblingDir {
 		t.Fatalf("ListCollections unexpected: %+v err=%v", cols, err)
 	}
 
 	opsHits, err := st.HybridSearch(ctx, SearchOptions{
 		Query:       "daemon",
 		QueryVec:    []float32{0.9, 0.1},
-		Collections: []string{"ops"},
+		Collections: []string{rootDir},
 		Alpha:       0.5,
 		TopK:        5,
 	})
-	if err != nil || len(opsHits) != 1 || opsHits[0].Collection != "ops" {
+	if err != nil || len(opsHits) != 1 || opsHits[0].Collection != rootDir {
 		t.Fatalf("collection-filtered HybridSearch unexpected: %+v err=%v", opsHits, err)
+	}
+}
+
+func TestSyncDirsPersistence(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	dirA := filepath.Join(t.TempDir(), "alpha")
+	dirB := filepath.Join(t.TempDir(), "beta")
+
+	recA, err := st.UpsertSyncDir(ctx, dirA)
+	if err != nil || recA.Path != filepath.Clean(dirA) || recA.CreatedAt == "" {
+		t.Fatalf("UpsertSyncDir alpha unexpected: %+v err=%v", recA, err)
+	}
+	if _, err = st.UpsertSyncDir(ctx, dirB); err != nil {
+		t.Fatalf("UpsertSyncDir beta: %v", err)
+	}
+	// Repeat upsert is idempotent and preserves created_at.
+	recA2, err := st.UpsertSyncDir(ctx, dirA)
+	if err != nil || recA2.Path != recA.Path || recA2.CreatedAt != recA.CreatedAt {
+		t.Fatalf("UpsertSyncDir idempotency unexpected: %+v err=%v", recA2, err)
+	}
+
+	dirs, err := st.ListSyncDirs(ctx)
+	if err != nil || len(dirs) != 2 {
+		t.Fatalf("ListSyncDirs unexpected: %+v err=%v", dirs, err)
+	}
+
+	if delErr := st.DeleteSyncDir(ctx, dirA); delErr != nil {
+		t.Fatalf("DeleteSyncDir alpha: %v", delErr)
+	}
+	if delErr := st.DeleteSyncDir(ctx, dirA); !errors.Is(delErr, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on repeat DeleteSyncDir, got %v", delErr)
 	}
 }

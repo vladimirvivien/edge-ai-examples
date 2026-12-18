@@ -38,7 +38,7 @@ type SourceInput struct {
 	MIME        string
 	SizeBytes   int64
 	Summary     string
-	Origin      string // "upload", "file", "api"
+	Origin      string // "file"
 	SourcePath  string
 	ContentHash string
 	Collection  string
@@ -175,7 +175,7 @@ CREATE TABLE IF NOT EXISTS sources (
 	mime         TEXT NOT NULL,
 	size_bytes   INTEGER NOT NULL,
 	summary      TEXT NOT NULL,
-	origin       TEXT NOT NULL DEFAULT 'upload',
+	origin       TEXT NOT NULL DEFAULT 'file',
 	source_path  TEXT NOT NULL DEFAULT '',
 	content_hash TEXT NOT NULL DEFAULT '',
 	collection   TEXT NOT NULL DEFAULT 'default',
@@ -208,6 +208,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
 	heading,
 	content='chunks',
 	content_rowid='id'
+);
+
+CREATE TABLE IF NOT EXISTS sync_dirs (
+	path       TEXT PRIMARY KEY,
+	created_at TEXT NOT NULL
 );
 
 CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
@@ -263,7 +268,7 @@ func ensureSourceColumns(db *sql.DB) error {
 		col string
 		ddl string
 	}{
-		{"origin", `ALTER TABLE sources ADD COLUMN origin TEXT NOT NULL DEFAULT 'upload'`},
+		{"origin", `ALTER TABLE sources ADD COLUMN origin TEXT NOT NULL DEFAULT 'file'`},
 		{"source_path", `ALTER TABLE sources ADD COLUMN source_path TEXT NOT NULL DEFAULT ''`},
 		{"content_hash", `ALTER TABLE sources ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''`},
 		{"collection", `ALTER TABLE sources ADD COLUMN collection TEXT NOT NULL DEFAULT 'default'`},
@@ -304,15 +309,20 @@ func (s *Store) UpsertSource(ctx context.Context, in SourceInput) (SourceSummary
 	sizeBytes := max(in.SizeBytes, 0)
 	origin := strings.TrimSpace(in.Origin)
 	if origin == "" {
-		origin = "upload"
-	}
-	collection := strings.TrimSpace(in.Collection)
-	if collection == "" {
-		collection = "default"
+		origin = "file"
 	}
 	sourcePath := ""
 	if strings.TrimSpace(in.SourcePath) != "" {
 		sourcePath = filepath.Clean(in.SourcePath)
+	}
+	collection := strings.TrimSpace(in.Collection)
+	switch {
+	case collection != "":
+		collection = filepath.Clean(collection)
+	case sourcePath != "":
+		collection = filepath.Dir(sourcePath)
+	default:
+		collection = "default"
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -930,6 +940,81 @@ func DecodeFloat32s(b []byte) []float32 {
 		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4 : (i+1)*4]))
 	}
 	return out
+}
+
+// SyncDirRecord describes a UI-added local directory persisted in SQLite.
+type SyncDirRecord struct {
+	Path      string `json:"path"`
+	CreatedAt string `json:"created_at"`
+}
+
+// UpsertSyncDir inserts or updates a local directory to index in SQLite.
+func (s *Store) UpsertSyncDir(ctx context.Context, path string) (SyncDirRecord, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return SyncDirRecord{}, fmt.Errorf("store: UpsertSyncDir: empty path")
+	}
+	cleanPath := filepath.Clean(trimmed)
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO sync_dirs(path, created_at)
+		VALUES (?, ?)
+		ON CONFLICT(path) DO NOTHING`,
+		cleanPath, now,
+	); err != nil {
+		return SyncDirRecord{}, fmt.Errorf("store: UpsertSyncDir: %w", err)
+	}
+
+	var rec SyncDirRecord
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT path, created_at FROM sync_dirs WHERE path = ?`, cleanPath,
+	).Scan(&rec.Path, &rec.CreatedAt); err != nil {
+		return SyncDirRecord{}, fmt.Errorf("store: UpsertSyncDir readback: %w", err)
+	}
+	return rec, nil
+}
+
+// ListSyncDirs returns all UI-added directories ordered by creation time and path.
+func (s *Store) ListSyncDirs(ctx context.Context) ([]SyncDirRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT path, created_at
+		FROM sync_dirs
+		ORDER BY created_at ASC, path ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("store: ListSyncDirs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []SyncDirRecord
+	for rows.Next() {
+		var rec SyncDirRecord
+		if scanErr := rows.Scan(&rec.Path, &rec.CreatedAt); scanErr != nil {
+			return nil, fmt.Errorf("store: ListSyncDirs scan: %w", scanErr)
+		}
+		out = append(out, rec)
+	}
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, fmt.Errorf("store: ListSyncDirs rows: %w", rowErr)
+	}
+	return out, nil
+}
+
+// DeleteSyncDir removes a persisted UI directory by path or returns ErrNotFound.
+func (s *Store) DeleteSyncDir(ctx context.Context, path string) error {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ErrNotFound
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM sync_dirs WHERE path = ?`, filepath.Clean(trimmed))
+	if err != nil {
+		return fmt.Errorf("store: DeleteSyncDir: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // CosineSimilarity computes normalized cosine similarity over the leading dim

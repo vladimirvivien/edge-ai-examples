@@ -24,8 +24,6 @@ import (
 	"github.com/vladimirvivien/edge-ai-examples/llm/know-now/internal/store"
 )
 
-const maxUploadBytes = 100 << 20 // 100 MiB cap per uploaded source file
-
 //go:embed web/*
 var embeddedWeb embed.FS
 
@@ -72,9 +70,10 @@ func NewWithOptions(svc *kb.Service, opts Options) (*Server, error) {
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /api/status", s.handleStatus)
 	apiMux.HandleFunc("GET /api/collections", s.handleListCollections)
+	apiMux.HandleFunc("GET /api/dirs", s.handleListDirs)
+	apiMux.HandleFunc("POST /api/dirs", s.handleAddDir)
+	apiMux.HandleFunc("DELETE /api/dirs", s.handleRemoveDir)
 	apiMux.HandleFunc("GET /api/sources", s.handleListSources)
-	apiMux.HandleFunc("POST /api/sources/upload", s.handleUpload)
-	apiMux.HandleFunc("POST /api/sources/upsert", s.handleUpsertSource)
 	apiMux.HandleFunc("DELETE /api/sources/{id}", s.handleDeleteSource)
 	apiMux.HandleFunc("GET /api/sources/{id}/raw", s.handleGetSourceRaw)
 	apiMux.HandleFunc("GET /api/chunks/{id}/frame", s.handleGetChunkFrame)
@@ -165,58 +164,56 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sources": sources})
 }
 
-func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid multipart upload: %v", err))
-		return
+func (s *Server) handleListDirs(w http.ResponseWriter, _ *http.Request) {
+	dirs := s.svc.ListSyncDirs()
+	if dirs == nil {
+		dirs = []kb.SyncDirInfo{}
 	}
-	if r.MultipartForm != nil {
-		defer func() { _ = r.MultipartForm.RemoveAll() }()
-	}
-
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "missing multipart field 'file'")
-		return
-	}
-	defer func() { _ = file.Close() }()
-
-	data, err := io.ReadAll(file)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("read uploaded file: %v", err))
-		return
-	}
-	if len(data) == 0 {
-		writeJSONError(w, http.StatusBadRequest, "uploaded file is empty")
-		return
-	}
-
-	name := filepath.Base(header.Filename)
-	summary, err := s.svc.IngestUploaded(r.Context(), name, data, kb.IngestMeta{
-		Origin:     "upload",
-		Collection: strings.TrimSpace(r.FormValue("collection")),
-		Caption:    strings.TrimSpace(r.FormValue("caption")),
-	})
-	if err != nil {
-		writeServiceError(w, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"source": summary})
+	writeJSON(w, http.StatusOK, map[string]any{"dirs": dirs})
 }
 
-func (s *Server) handleUpsertSource(w http.ResponseWriter, r *http.Request) {
-	var req kb.UpsertRequest
+func (s *Server) handleAddDir(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path string `json:"path"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	summary, err := s.svc.UpsertDirect(r.Context(), req)
+	info, started, err := s.svc.AddSyncDir(r.Context(), req.Path)
 	if err != nil {
 		writeServiceError(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"source": summary})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"dir":      info,
+		"indexing": started,
+	})
+}
+
+func (s *Server) handleRemoveDir(w http.ResponseWriter, r *http.Request) {
+	dirPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if dirPath == "" {
+		writeJSONError(w, http.StatusBadRequest, "path query parameter is required")
+		return
+	}
+	pruneParam := strings.TrimSpace(r.URL.Query().Get("prune"))
+	prune := pruneParam == "1" || strings.EqualFold(pruneParam, "true")
+
+	err := s.svc.RemoveSyncDir(r.Context(), dirPath, prune)
+	if errors.Is(err, kb.ErrConfiguredSyncDir) {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSONError(w, http.StatusNotFound, "directory not found")
+		return
+	}
+	if err != nil {
+		writeServiceError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"removed": dirPath})
 }
 
 func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {

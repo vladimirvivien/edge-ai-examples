@@ -79,15 +79,15 @@ func TestVideoSkippedWithoutFFmpegAndVisualOnly(t *testing.T) {
 	svcNoFF, _ := newTestKBWithCounter(t, false)
 	svcNoFF.ffmpegAvailable = func() bool { return false }
 
-	rep, err := svcNoFF.SyncDir(ctx, SyncSourceSpec{Path: root, Collection: "ops"})
+	rep, err := svcNoFF.SyncDir(ctx, SyncSourceSpec{Path: root})
 	if err != nil {
 		t.Fatalf("SyncDir without ffmpeg: %v", err)
 	}
 	if rep.Indexed != 1 || rep.SkippedVideo != 1 {
 		t.Fatalf("expected 1 indexed and 1 skipped_video, got %+v", rep)
 	}
-	if _, upErr := svcNoFF.IngestUploaded(ctx, "clip.mp4", []byte("FAKE"), IngestMeta{}); !errors.Is(upErr, ErrFFmpegMissing) {
-		t.Fatalf("expected ErrFFmpegMissing on upload, got %v", upErr)
+	if _, upErr := svcNoFF.IngestFile(ctx, filepath.Join(root, "clip.mp4"), IngestMeta{}); !errors.Is(upErr, ErrFFmpegMissing) {
+		t.Fatalf("expected ErrFFmpegMissing on IngestFile, got %v", upErr)
 	}
 	if !ContainsVideoFiles([]SyncSourceSpec{{Path: root}}) {
 		t.Fatalf("expected ContainsVideoFiles to find clip.mp4")
@@ -96,7 +96,7 @@ func TestVideoSkippedWithoutFFmpegAndVisualOnly(t *testing.T) {
 	// Visual-only video indexing works when generator is nil (-no-llm).
 	svcVis, embVis := newTestKBWithCounter(t, false)
 	svcVis.videoExtractor = syntheticVideoExtractor(false)
-	src, err := svcVis.IngestFile(ctx, filepath.Join(root, "clip.mp4"), IngestMeta{Collection: "ops"})
+	src, err := svcVis.IngestFile(ctx, filepath.Join(root, "clip.mp4"), IngestMeta{})
 	if err != nil {
 		t.Fatalf("IngestFile visual-only video: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestVideoIngestionSearchDeltaAndAskClamping(t *testing.T) {
 		return syntheticVideoExtractor(true)(ctx, videoPath, extractAudio)
 	}
 
-	rep, err := svc.SyncDir(ctx, SyncSourceSpec{Path: root, Collection: "field"})
+	rep, err := svc.SyncDir(ctx, SyncSourceSpec{Path: root})
 	if err != nil {
 		t.Fatalf("SyncDir video: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestVideoIngestionSearchDeltaAndAskClamping(t *testing.T) {
 	}
 
 	// Repeat sync skips extraction via streaming SHA-256 delta check.
-	rep2, err := svc.SyncDir(ctx, SyncSourceSpec{Path: root, Collection: "field"})
+	rep2, err := svc.SyncDir(ctx, SyncSourceSpec{Path: root})
 	if err != nil {
 		t.Fatalf("SyncDir repeat: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestVideoIngestionSearchDeltaAndAskClamping(t *testing.T) {
 	}
 
 	// Search by transcribed spoken word matches rooftop.mp4 with timestamp heading.
-	hits, err := svc.Search(ctx, SearchRequest{Query: "rooftop unit seven", Collections: []string{"field"}, TopK: 4})
+	hits, err := svc.Search(ctx, SearchRequest{Query: "rooftop unit seven", Collections: []string{root}, TopK: 4})
 	if err != nil || len(hits) == 0 || hits[0].Kind != "video" {
 		t.Fatalf("unexpected video Search hits=%+v err=%v", hits, err)
 	}
@@ -169,7 +169,7 @@ func TestVideoIngestionSearchDeltaAndAskClamping(t *testing.T) {
 	// AskStream attaches segment keyframes and compacts VisualTokenBudget from 280 to 70.
 	res, err := svc.AskStream(ctx, AskRequest{
 		Question:          "What did the rooftop inspection show?",
-		Collections:       []string{"field"},
+		Collections:       []string{root},
 		VisualTokenBudget: 280,
 	}, nil)
 	if err != nil {
@@ -184,21 +184,6 @@ func TestVideoIngestionSearchDeltaAndAskClamping(t *testing.T) {
 	}
 	if len(lastReq.Images) == 0 {
 		t.Fatalf("expected video keyframes attached to GenerateRequest.Images")
-	}
-
-	// Uploaded video persists under <db>.files/ and is cleaned up when deleted.
-	upVid, err := svc.IngestUploaded(ctx, "upload-demo.mp4", []byte(videoPayload), IngestMeta{Collection: "uploads"})
-	if err != nil || upVid.SourcePath == "" {
-		t.Fatalf("IngestUploaded video: %+v err=%v", upVid, err)
-	}
-	if _, statErr := os.Stat(upVid.SourcePath); statErr != nil {
-		t.Fatalf("expected uploaded video stored in filesDir: %v", statErr)
-	}
-	if delErr := svc.DeleteSource(ctx, upVid.ID); delErr != nil {
-		t.Fatalf("DeleteSource uploaded video: %v", delErr)
-	}
-	if _, statErr := os.Stat(upVid.SourcePath); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected uploaded video removed on DeleteSource, got %v", statErr)
 	}
 }
 

@@ -5,7 +5,6 @@ package kb
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -39,6 +38,9 @@ var (
 
 	// ErrModelsFailed indicates background model provisioning or loading failed.
 	ErrModelsFailed = errors.New("models failed to load")
+
+	// ErrConfiguredSyncDir indicates a directory comes from -dir or config and cannot be removed via the UI.
+	ErrConfiguredSyncDir = errors.New("kb: directory is configured via -dir or config file")
 )
 
 // ModelsStatus describes background model provisioning and runtime load state.
@@ -55,7 +57,6 @@ type ModelsStatus struct {
 type IndexingStatus struct {
 	Active      bool   `json:"active"`
 	CurrentPath string `json:"current_path,omitempty"`
-	Collection  string `json:"collection,omitempty"`
 	Total       int    `json:"total"`
 	Processed   int    `json:"processed"`
 	Indexed     int    `json:"indexed"`
@@ -73,6 +74,7 @@ type Status struct {
 	Stats       store.Stats               `json:"stats"`
 	Collections []store.CollectionSummary `json:"collections,omitempty"`
 	SyncSources int                       `json:"sync_sources"`
+	SyncDirs    []SyncDirInfo             `json:"sync_dirs,omitempty"`
 	Indexing    IndexingStatus            `json:"indexing"`
 }
 
@@ -109,19 +111,6 @@ type IngestMeta struct {
 	ContentHash string `json:"content_hash,omitempty"`
 	Collection  string `json:"collection,omitempty"`
 	Caption     string `json:"caption,omitempty"`
-}
-
-// UpsertRequest declares an idempotent API source upsert payload.
-type UpsertRequest struct {
-	ID            string `json:"id,omitempty"`
-	Name          string `json:"name"`
-	Path          string `json:"path,omitempty"`
-	Collection    string `json:"collection,omitempty"`
-	Kind          string `json:"kind,omitempty"`
-	MIME          string `json:"mime,omitempty"`
-	Content       string `json:"content,omitempty"`
-	ContentBase64 string `json:"content_base64,omitempty"`
-	Caption       string `json:"caption,omitempty"`
 }
 
 // AskResult captures the completed answer, matched hits, and runtime metrics.
@@ -174,11 +163,12 @@ func WithSyncSources(specs []SyncSourceSpec) ServiceOption {
 	}
 }
 
-// WithFilesDir overrides the directory where non-filesystem sources (uploads
-// and API upserts) are stored on disk.
-func WithFilesDir(dir string) ServiceOption {
+// WithSyncDefaults sets default walk bounds inherited by UI-added local directories.
+func WithSyncDefaults(maxDepth int, maxFileBytes int64, prune bool) ServiceOption {
 	return func(s *Service) {
-		s.filesDir = filepath.Clean(dir)
+		s.defaultMaxDepth = maxDepth
+		s.defaultMaxFileBytes = maxFileBytes
+		s.defaultPrune = prune
 	}
 }
 
@@ -202,13 +192,21 @@ type Service struct {
 	generator           engine.Generator
 	llmExpected         bool
 	modelsState         ModelsStatus
-	filesDir            string
 	chunkOpts           chunk.Options
 	defaultTopK         int
 	defaultAlpha        float64
 	defaultDim          int
 	defaultVisualBudget int
+	defaultMaxDepth     int
+	defaultMaxFileBytes int64
+	defaultPrune        bool
+	syncSourcesMu       sync.RWMutex
 	syncSources         []SyncSourceSpec
+	uiSyncSources       []SyncSourceSpec
+	closing             bool
+	bgCtx               context.Context
+	bgCancel            context.CancelFunc
+	bgWG                sync.WaitGroup
 	syncMu              sync.Mutex
 	indexStateMu        sync.RWMutex
 	indexOps            int
@@ -341,20 +339,16 @@ func (s *Service) CheckChatReady() error {
 	return nil
 }
 
-func (s *Service) beginIndexOp(reset bool, collection, currentPath string) {
+func (s *Service) beginIndexOp(reset bool, currentPath string) {
 	s.indexStateMu.Lock()
 	defer s.indexStateMu.Unlock()
 	if s.indexOps == 0 || reset {
 		s.indexState = IndexingStatus{
 			Active:      true,
-			Collection:  collection,
 			CurrentPath: currentPath,
 		}
 	} else {
 		s.indexState.Active = true
-		if collection != "" {
-			s.indexState.Collection = collection
-		}
 		if currentPath != "" {
 			s.indexState.CurrentPath = currentPath
 		}
@@ -368,10 +362,9 @@ func (s *Service) setIndexTotal(total int) {
 	s.indexState.Total = total
 }
 
-func (s *Service) setIndexCurrent(collection, currentPath string) {
+func (s *Service) setIndexCurrent(currentPath string) {
 	s.indexStateMu.Lock()
 	defer s.indexStateMu.Unlock()
-	s.indexState.Collection = collection
 	s.indexState.CurrentPath = currentPath
 }
 
@@ -417,15 +410,18 @@ func (s *Service) canExtractVideo() bool {
 
 // NewService constructs a knowledge Service. gen may be nil for search-only mode.
 func NewService(st *store.Store, emb engine.Embedder, gen engine.Generator, opts ...ServiceOption) *Service {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Service{
 		store:               st,
 		embedder:            emb,
 		generator:           gen,
 		llmExpected:         gen != nil,
-		filesDir:            managedFilesDir(st.Path()),
 		defaultTopK:         defaultTopK,
 		defaultAlpha:        defaultAlpha,
 		defaultVisualBudget: defaultVisualTokenBudget,
+		defaultMaxDepth:     defaultMaxDirDepth,
+		bgCtx:               bgCtx,
+		bgCancel:            bgCancel,
 		modelsState: ModelsStatus{
 			Loading:       false,
 			Phase:         "ready",
@@ -440,26 +436,32 @@ func NewService(st *store.Store, emb engine.Embedder, gen engine.Generator, opts
 	}
 	s.modelsState.EmbedderReady = s.embedder != nil
 	s.modelsState.LLMReady = s.generator != nil
+	for i := range s.syncSources {
+		if norm, err := normalizeSyncPath(s.syncSources[i].Path); err == nil {
+			s.syncSources[i].Path = norm
+		}
+	}
+	if st != nil {
+		if saved, listErr := st.ListSyncDirs(context.Background()); listErr == nil {
+			for _, rec := range saved {
+				s.uiSyncSources = append(s.uiSyncSources, s.newUISyncSpec(rec.Path))
+			}
+		}
+	}
 	return s
 }
 
-// FilesDir returns the directory used to store uploaded and API-upserted source files.
-func (s *Service) FilesDir() string {
-	return s.filesDir
-}
-
-func managedFilesDir(dbPath string) string {
-	trimmed := strings.TrimSpace(dbPath)
-	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file:") {
-		return filepath.Join(os.TempDir(), "know-now-files")
+// Close cancels background directory indexing, waits for active background syncs,
+// and closes any loaded runtime models.
+func (s *Service) Close() error {
+	s.syncSourcesMu.Lock()
+	s.closing = true
+	s.syncSourcesMu.Unlock()
+	if s.bgCancel != nil {
+		s.bgCancel()
 	}
-	clean := filepath.Clean(trimmed)
-	ext := filepath.Ext(clean)
-	base := strings.TrimSuffix(clean, ext)
-	if base == "" {
-		base = clean
-	}
-	return base + ".files"
+	s.bgWG.Wait()
+	return s.CloseModels()
 }
 
 // Status returns runtime model capabilities and current store counts.
@@ -499,6 +501,8 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		}
 	}
 
+	dirs := s.ListSyncDirs()
+
 	return Status{
 		LLM:         llmSummary,
 		LLMEnabled:  llmExpected,
@@ -506,7 +510,8 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		Models:      ms,
 		Stats:       stats,
 		Collections: cols,
-		SyncSources: len(s.syncSources),
+		SyncSources: len(dirs),
+		SyncDirs:    dirs,
 		Indexing:    s.indexingSnapshot(),
 	}, nil
 }
@@ -528,18 +533,10 @@ func (s *Service) ListSources(ctx context.Context) ([]store.SourceSummary, error
 	return s.store.ListSources(ctx)
 }
 
-// DeleteSource deletes a source and its chunks by ID, cleaning up any
-// managed uploaded/API copy on disk without touching indexed -dir files.
+// DeleteSource deletes a source index record and its chunks by ID without
+// modifying files on disk.
 func (s *Service) DeleteSource(ctx context.Context, id string) error {
-	src, err := s.store.GetSource(ctx, id)
-	if err != nil {
-		return err
-	}
-	if err := s.store.DeleteSource(ctx, id); err != nil {
-		return err
-	}
-	s.removeManagedFile(src)
-	return nil
+	return s.store.DeleteSource(ctx, id)
 }
 
 // GetSource returns metadata and on-disk SourcePath for id.
@@ -550,11 +547,6 @@ func (s *Service) GetSource(ctx context.Context, id string) (store.SourceSummary
 // GetChunkFirstFrame returns the first keyframe JPEG stored for chunkID.
 func (s *Service) GetChunkFirstFrame(ctx context.Context, chunkID int64) (mime string, data []byte, err error) {
 	return s.store.GetChunkFirstFrame(ctx, chunkID)
-}
-
-// IngestText splits Markdown/plain text, embeds each passage, and saves it.
-func (s *Service) IngestText(ctx context.Context, id, name, mime, content string) (store.SourceSummary, error) {
-	return s.ingestTextWithMeta(ctx, name, mime, content, IngestMeta{ID: id})
 }
 
 func (s *Service) ingestTextWithMeta(ctx context.Context, name, mime, content string, meta IngestMeta) (store.SourceSummary, error) {
@@ -611,25 +603,24 @@ func (s *Service) ingestTextWithMeta(ctx context.Context, name, mime, content st
 		}
 	}
 
+	origin := meta.Origin
+	if origin == "" {
+		origin = "file"
+	}
 	summary := previewText(pieces[0].Text, 120)
-	return s.upsertSourceWithDisk(ctx, store.SourceInput{
+	return s.store.UpsertSource(ctx, store.SourceInput{
 		ID:          id,
 		Name:        name,
 		Kind:        "text",
 		MIME:        mime,
 		SizeBytes:   int64(len(raw)),
 		Summary:     summary,
-		Origin:      meta.Origin,
+		Origin:      origin,
 		SourcePath:  meta.SourcePath,
 		ContentHash: hash,
 		Collection:  meta.Collection,
 		Chunks:      chunksIn,
-	}, raw)
-}
-
-// IngestImage embeds raw image bytes into the shared multimodal vector space and stores them.
-func (s *Service) IngestImage(ctx context.Context, id, name, mime string, data []byte, caption string) (store.SourceSummary, error) {
-	return s.ingestImageWithMeta(ctx, name, mime, data, IngestMeta{ID: id, Caption: caption})
+	})
 }
 
 func (s *Service) ingestImageWithMeta(ctx context.Context, name, mime string, data []byte, meta IngestMeta) (store.SourceSummary, error) {
@@ -663,14 +654,18 @@ func (s *Service) ingestImageWithMeta(ctx context.Context, name, mime string, da
 		desc = fmt.Sprintf("Visual source %s (%s)", name, mime)
 	}
 
-	return s.upsertSourceWithDisk(ctx, store.SourceInput{
+	origin := meta.Origin
+	if origin == "" {
+		origin = "file"
+	}
+	return s.store.UpsertSource(ctx, store.SourceInput{
 		ID:          id,
 		Name:        name,
 		Kind:        "image",
 		MIME:        mime,
 		SizeBytes:   int64(len(data)),
 		Summary:     previewText(desc, 120),
-		Origin:      meta.Origin,
+		Origin:      origin,
 		SourcePath:  meta.SourcePath,
 		ContentHash: hash,
 		Collection:  meta.Collection,
@@ -682,12 +677,7 @@ func (s *Service) ingestImageWithMeta(ctx context.Context, name, mime string, da
 				Embedding: vec,
 			},
 		},
-	}, data)
-}
-
-// IngestAudio transcribes spoken audio via Gemma 4, chunks the transcript, and embeds it.
-func (s *Service) IngestAudio(ctx context.Context, id, name, mime string, data []byte) (store.SourceSummary, error) {
-	return s.ingestAudioWithMeta(ctx, name, mime, data, IngestMeta{ID: id})
+	})
 }
 
 func (s *Service) ingestAudioWithMeta(ctx context.Context, name, mime string, data []byte, meta IngestMeta) (store.SourceSummary, error) {
@@ -750,146 +740,23 @@ func (s *Service) ingestAudioWithMeta(ctx context.Context, name, mime string, da
 		}
 	}
 
-	return s.upsertSourceWithDisk(ctx, store.SourceInput{
+	origin := meta.Origin
+	if origin == "" {
+		origin = "file"
+	}
+	return s.store.UpsertSource(ctx, store.SourceInput{
 		ID:          id,
 		Name:        name,
 		Kind:        "audio",
 		MIME:        mime,
 		SizeBytes:   int64(len(data)),
 		Summary:     previewText(transcript, 120),
-		Origin:      meta.Origin,
+		Origin:      origin,
 		SourcePath:  meta.SourcePath,
 		ContentHash: hash,
 		Collection:  meta.Collection,
 		Chunks:      chunksIn,
-	}, data)
-}
-
-// IngestUploaded dispatches raw uploaded bytes according to filename extension.
-func (s *Service) IngestUploaded(ctx context.Context, name string, data []byte, meta IngestMeta) (sum store.SourceSummary, retErr error) {
-	if len(data) == 0 {
-		return store.SourceSummary{}, fmt.Errorf("kb: file %q is empty", name)
-	}
-	kind, mime, ok := ClassifyFile(name)
-	if !ok {
-		return store.SourceSummary{}, fmt.Errorf("kb: unsupported file extension for %q", filepath.Base(name))
-	}
-	if meta.Origin == "" {
-		meta.Origin = "upload"
-	}
-	if _, err := s.getEmbedder(); err != nil {
-		return store.SourceSummary{}, err
-	}
-	if kind == "audio" || (kind == "video" && s.HasLLM()) {
-		if _, err := s.getGenerator(); err != nil {
-			return store.SourceSummary{}, err
-		}
-	}
-	baseName := filepath.Base(name)
-	s.beginIndexOp(false, meta.Collection, baseName)
-	defer func() {
-		s.endIndexOp(retErr)
-	}()
-	return s.ingestByKind(ctx, baseName, kind, mime, data, meta)
-}
-
-// UpsertDirect ingests a source pushed directly through the HTTP upsert API.
-func (s *Service) UpsertDirect(ctx context.Context, req UpsertRequest) (store.SourceSummary, error) {
-	name := strings.TrimSpace(req.Name)
-	if name == "" && strings.TrimSpace(req.Path) != "" {
-		name = filepath.Base(req.Path)
-	}
-	if name == "" {
-		return store.SourceSummary{}, fmt.Errorf("kb: upsert requires name or path")
-	}
-
-	var data []byte
-	switch {
-	case req.ContentBase64 != "":
-		raw, err := base64.StdEncoding.DecodeString(req.ContentBase64)
-		if err != nil {
-			return store.SourceSummary{}, fmt.Errorf("kb: invalid content_base64: %w", err)
-		}
-		data = raw
-	case req.Content != "":
-		data = []byte(req.Content)
-	default:
-		return store.SourceSummary{}, fmt.Errorf("kb: upsert requires content or content_base64")
-	}
-
-	kind := strings.ToLower(strings.TrimSpace(req.Kind))
-	mime := strings.TrimSpace(req.MIME)
-	if kind == "" || mime == "" {
-		cKind, cMIME, ok := ClassifyFile(name)
-		if !ok {
-			if kind == "" {
-				kind = "text"
-			}
-			if mime == "" {
-				mime = "text/plain; charset=utf-8"
-			}
-		} else {
-			if kind == "" {
-				kind = cKind
-			}
-			if mime == "" {
-				mime = cMIME
-			}
-		}
-	}
-
-	id := strings.TrimSpace(req.ID)
-	if id == "" {
-		if strings.TrimSpace(req.Path) != "" {
-			id = pathSourceID(req.Path)
-		} else {
-			id = makeSourceID(name, data)
-		}
-	}
-
-	return s.ingestByKind(ctx, name, kind, mime, data, IngestMeta{
-		ID:          id,
-		Origin:      "api",
-		SourcePath:  req.Path,
-		ContentHash: sha256Hex(data),
-		Collection:  req.Collection,
-		Caption:     req.Caption,
 	})
-}
-
-func (s *Service) ingestVideoWithMeta(ctx context.Context, name, mime string, data []byte, meta IngestMeta) (store.SourceSummary, error) {
-	if len(data) == 0 {
-		return store.SourceSummary{}, fmt.Errorf("kb: video %q is empty", name)
-	}
-	if !s.canExtractVideo() {
-		return store.SourceSummary{}, ErrFFmpegMissing
-	}
-	if mime == "" {
-		mime = "video/mp4"
-	}
-	id := meta.ID
-	if id == "" {
-		id = makeSourceID(name, data)
-	}
-	hash := meta.ContentHash
-	if hash == "" {
-		hash = sha256Hex(data)
-	}
-	meta.ID = id
-	meta.ContentHash = hash
-
-	createdManaged, err := s.ensureDiskSource(&meta, id, name, data)
-	if err != nil {
-		return store.SourceSummary{}, err
-	}
-	sum, inErr := s.ingestVideoPathWithMeta(ctx, name, mime, meta.SourcePath, int64(len(data)), meta)
-	if inErr != nil {
-		if createdManaged != "" {
-			_ = os.Remove(createdManaged)
-		}
-		return store.SourceSummary{}, inErr
-	}
-	return sum, nil
 }
 
 func (s *Service) ingestVideoPathWithMeta(ctx context.Context, name, mime, videoPath string, sizeBytes int64, meta IngestMeta) (store.SourceSummary, error) {
@@ -961,137 +828,23 @@ func (s *Service) ingestVideoPathWithMeta(ctx context.Context, name, mime, video
 		return store.SourceSummary{}, fmt.Errorf("kb: no indexable video frames found in %q", name)
 	}
 
-	prev, prevErr := s.store.GetSource(ctx, meta.ID)
-	src, err := s.store.UpsertSource(ctx, store.SourceInput{
+	origin := meta.Origin
+	if origin == "" {
+		origin = "file"
+	}
+	return s.store.UpsertSource(ctx, store.SourceInput{
 		ID:          meta.ID,
 		Name:        name,
 		Kind:        "video",
 		MIME:        mime,
 		SizeBytes:   sizeBytes,
 		Summary:     previewText(chunksIn[0].Content, 120),
-		Origin:      meta.Origin,
+		Origin:      origin,
 		SourcePath:  meta.SourcePath,
 		ContentHash: meta.ContentHash,
 		Collection:  meta.Collection,
 		Chunks:      chunksIn,
 	})
-	if err != nil {
-		return store.SourceSummary{}, err
-	}
-	if prevErr == nil && prev.SourcePath != "" && prev.SourcePath != src.SourcePath {
-		s.removeManagedFile(prev)
-	}
-	return src, nil
-}
-
-func (s *Service) upsertSourceWithDisk(ctx context.Context, in store.SourceInput, data []byte) (store.SourceSummary, error) {
-	prev, prevErr := s.store.GetSource(ctx, in.ID)
-
-	meta := IngestMeta{
-		Origin:     in.Origin,
-		SourcePath: in.SourcePath,
-	}
-	createdManaged, err := s.ensureDiskSource(&meta, in.ID, in.Name, data)
-	if err != nil {
-		return store.SourceSummary{}, err
-	}
-	in.Origin = meta.Origin
-	in.SourcePath = meta.SourcePath
-
-	src, err := s.store.UpsertSource(ctx, in)
-	if err != nil {
-		if createdManaged != "" {
-			_ = os.Remove(createdManaged)
-		}
-		return store.SourceSummary{}, err
-	}
-	if prevErr == nil && prev.SourcePath != "" && prev.SourcePath != src.SourcePath {
-		s.removeManagedFile(prev)
-	}
-	return src, nil
-}
-
-func (s *Service) ensureDiskSource(meta *IngestMeta, id, name string, data []byte) (createdManaged string, err error) {
-	if meta.Origin == "file" && meta.SourcePath != "" {
-		return "", nil
-	}
-	if meta.Origin == "" {
-		meta.Origin = "upload"
-	}
-	managedPath, writeErr := s.writeManagedFile(id, name, data)
-	if writeErr != nil {
-		return "", writeErr
-	}
-	meta.SourcePath = managedPath
-	return managedPath, nil
-}
-
-func (s *Service) writeManagedFile(id, name string, data []byte) (string, error) {
-	if strings.TrimSpace(s.filesDir) == "" {
-		return "", fmt.Errorf("kb: managed files directory is not configured")
-	}
-	if err := os.MkdirAll(s.filesDir, 0o755); err != nil {
-		return "", fmt.Errorf("kb: create managed files dir: %w", err)
-	}
-	dest := filepath.Clean(filepath.Join(s.filesDir, sanitizeFileID(id)+safeExt(name)))
-	if !isPathWithin(s.filesDir, dest) {
-		return "", fmt.Errorf("kb: unsafe managed file path %q", dest)
-	}
-	if err := os.WriteFile(dest, data, 0o600); err != nil {
-		return "", fmt.Errorf("kb: write managed file %q: %w", name, err)
-	}
-	return dest, nil
-}
-
-func (s *Service) removeManagedFile(src store.SourceSummary) {
-	if src.Origin == "file" || strings.TrimSpace(src.SourcePath) == "" {
-		return
-	}
-	if !isPathWithin(s.filesDir, src.SourcePath) {
-		return
-	}
-	_ = os.Remove(src.SourcePath)
-}
-
-func isPathWithin(baseDir, targetPath string) bool {
-	absBase, err := filepath.Abs(baseDir)
-	if err != nil {
-		return false
-	}
-	absTarget, err := filepath.Abs(targetPath)
-	if err != nil {
-		return false
-	}
-	rel, err := filepath.Rel(absBase, absTarget)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-func sanitizeFileID(id string) string {
-	var b strings.Builder
-	for _, r := range id {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
-		}
-	}
-	out := strings.Trim(b.String(), "_")
-	if out == "" {
-		return "source"
-	}
-	return out
-}
-
-func safeExt(name string) string {
-	ext := filepath.Ext(filepath.Base(name))
-	if len(ext) > 16 || strings.ContainsAny(ext, `/\:*?"<>| `) {
-		return ""
-	}
-	return ext
 }
 
 func (s *Service) ingestByKind(ctx context.Context, name, kind, mime string, data []byte, meta IngestMeta) (store.SourceSummary, error) {
@@ -1102,8 +855,6 @@ func (s *Service) ingestByKind(ctx context.Context, name, kind, mime string, dat
 		return s.ingestImageWithMeta(ctx, name, mime, data, meta)
 	case "audio":
 		return s.ingestAudioWithMeta(ctx, name, mime, data, meta)
-	case "video":
-		return s.ingestVideoWithMeta(ctx, name, mime, data, meta)
 	default:
 		return store.SourceSummary{}, fmt.Errorf("kb: unsupported source kind %q", kind)
 	}
@@ -1146,15 +897,42 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) ([]store.Hit, e
 		queryVec = vec
 	}
 
+	collections := normalizeCollectionFilters(req.Collections)
+
 	return s.store.HybridSearch(ctx, store.SearchOptions{
 		Query:       req.Query,
 		QueryVec:    queryVec,
 		SourceIDs:   req.SourceIDs,
-		Collections: req.Collections,
+		Collections: collections,
 		TopK:        topK,
 		Alpha:       alpha,
 		Dim:         dim,
 	})
+}
+
+func normalizeCollectionFilters(cols []string) []string {
+	if len(cols) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(cols))
+	seen := make(map[string]struct{}, len(cols))
+	for _, raw := range cols {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		norm, err := normalizeSyncPath(trimmed)
+		if err != nil {
+			norm = trimmed
+		}
+		key := syncPathKey(norm)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
 }
 
 // AskStream executes either Hybrid lookup or Agentic Tool-Calling and streams events.
@@ -1304,15 +1082,16 @@ func (s *Service) askAgenticStream(ctx context.Context, gen engine.Generator, re
 		if listErr != nil {
 			return "", listErr
 		}
-		colFilter := make(map[string]struct{}, len(req.Collections))
-		for _, c := range req.Collections {
-			colFilter[c] = struct{}{}
+		normCols := normalizeCollectionFilters(req.Collections)
+		colFilter := make(map[string]struct{}, len(normCols))
+		for _, c := range normCols {
+			colFilter[syncPathKey(c)] = struct{}{}
 		}
 		var b strings.Builder
 		matched := 0
 		for _, item := range list {
 			if len(colFilter) > 0 {
-				if _, ok := colFilter[item.Collection]; !ok {
+				if _, ok := colFilter[syncPathKey(item.Collection)]; !ok {
 					continue
 				}
 			}

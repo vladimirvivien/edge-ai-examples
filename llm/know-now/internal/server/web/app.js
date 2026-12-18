@@ -7,6 +7,7 @@
   const state = {
     mode: "hybrid",
     sources: [],
+    dirs: [],
     collections: [],
     selectedCollection: "",
     selectedIDs: new Set(),
@@ -20,6 +21,7 @@
     refreshInFlight: false,
     refreshPromise: null,
     pollTimer: null,
+    lastDirsSig: "",
     lastSourcesSig: "",
     lastCollectionsSig: "",
     abortController: null,
@@ -37,8 +39,10 @@
     pillIndexingText: document.getElementById("pillIndexingText"),
     btnSync: document.getElementById("btnSync"),
     btnTheme: document.getElementById("btnTheme"),
-    dropzone: document.getElementById("dropzone"),
-    fileInput: document.getElementById("fileInput"),
+    dirForm: document.getElementById("dirForm"),
+    dirPathInput: document.getElementById("dirPathInput"),
+    btnAddDir: document.getElementById("btnAddDir"),
+    dirList: document.getElementById("dirList"),
     collectionFilter: document.getElementById("collectionFilter"),
     indexingBanner: document.getElementById("indexingBanner"),
     indexingBannerText: document.getElementById("indexingBannerText"),
@@ -247,11 +251,17 @@
           const st = await statusRes.json();
           state.llmEnabled = st.llm_enabled !== false;
           state.collections = st.collections || [];
+          state.dirs = st.sync_dirs || [];
           state.models = st.models || null;
           state.modelsLoading = Boolean(state.models && state.models.loading);
           state.indexing = st.indexing || null;
           state.isIndexing = Boolean(state.indexing && state.indexing.active);
           el.btnSync.classList.toggle("hidden", !(st.sync_sources > 0));
+          const dirsSig = JSON.stringify(state.dirs.map((d) => [d.path, d.from_config]));
+          if (dirsSig !== state.lastDirsSig) {
+            state.lastDirsSig = dirsSig;
+            renderDirs();
+          }
           renderModelsStatus(state.models);
           renderIndexingStatus(state.indexing);
           const m = state.models;
@@ -343,14 +353,79 @@
     return run;
   }
 
+  function folderBaseName(fullPath) {
+    const trimmed = String(fullPath || "").replace(/[\\/]+$/, "");
+    if (!trimmed) return fullPath || "/";
+    const parts = trimmed.split(/[\\/]/);
+    return parts[parts.length - 1] || trimmed;
+  }
+
+  function shortDirPath(fullPath) {
+    const trimmed = String(fullPath || "").replace(/[\\/]+$/, "");
+    if (!trimmed) return fullPath || "/";
+    const sep = trimmed.includes("\\") ? "\\" : "/";
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    if (parts.length <= 2) {
+      return trimmed;
+    }
+    return `…${sep}${parts[parts.length - 2]}${sep}${parts[parts.length - 1]}`;
+  }
+
+  function renderDirs() {
+    el.dirList.innerHTML = "";
+    if (state.dirs.length === 0) {
+      el.dirList.classList.add("hidden");
+      return;
+    }
+    el.dirList.classList.remove("hidden");
+    for (const d of state.dirs) {
+      const li = document.createElement("li");
+      li.className = "dir-item";
+
+      const info = document.createElement("div");
+      info.className = "dir-info";
+      const label = folderBaseName(d.path);
+      const shortPath = shortDirPath(d.path);
+      info.innerHTML = `<span class="dir-name" title="${escapeHTML(d.path)}">${escapeHTML(shortPath)}</span>`;
+      li.appendChild(info);
+
+      if (d.from_config) {
+        const tag = document.createElement("span");
+        tag.className = "dir-tag";
+        tag.title = "Configured via -dir or config file";
+        tag.textContent = "CLI";
+        li.appendChild(tag);
+      } else {
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "icon-del";
+        rm.title = `Remove ${d.path} and its indexed records`;
+        rm.textContent = "×";
+        rm.addEventListener("click", async () => {
+          const res = await fetch(`/api/dirs?path=${encodeURIComponent(d.path)}&prune=true`, { method: "DELETE" });
+          if (res.ok) {
+            await refreshStatusAndSources({ suppressCompleteToast: true });
+            showToast(`Removed ${label}`);
+          } else {
+            const errData = await res.json().catch(() => ({ error: "remove failed" }));
+            showToast(errData.error || "remove failed");
+          }
+        });
+        li.appendChild(rm);
+      }
+      el.dirList.appendChild(li);
+    }
+  }
+
   function renderCollectionFilter() {
     const prev = state.selectedCollection;
-    el.collectionFilter.innerHTML = `<option value="">All collections</option>`;
+    el.collectionFilter.innerHTML = `<option value="">All folders</option>`;
     let foundPrev = prev === "";
     for (const col of state.collections) {
       const opt = document.createElement("option");
       opt.value = col.name;
-      opt.textContent = `${col.name} (${col.sources})`;
+      opt.title = col.name;
+      opt.textContent = `${shortDirPath(col.name)} (${col.sources})`;
       if (col.name === prev) {
         opt.selected = true;
         foundPrev = true;
@@ -366,7 +441,7 @@
     if (!state.selectedCollection) {
       return state.sources;
     }
-    return state.sources.filter((s) => (s.collection || "default") === state.selectedCollection);
+    return state.sources.filter((s) => (s.collection || "") === state.selectedCollection);
   }
 
   function renderSources() {
@@ -377,7 +452,7 @@
       if (state.sources.length === 0 && state.isIndexing) {
         el.scopeSummary.textContent = "Indexing sources...";
       } else {
-        el.scopeSummary.textContent = state.sources.length === 0 ? "No sources indexed yet" : "No sources in selected collection";
+        el.scopeSummary.textContent = state.sources.length === 0 ? "No sources indexed yet" : "No sources in selected folder";
       }
       return;
     }
@@ -401,7 +476,10 @@
 
       const badgeLabel = src.kind === "image" ? "IMG" : src.kind === "audio" ? "AUD" : src.kind === "video" ? "VID" : "MD";
       const badgeClass = `kind-badge kind-${src.kind}`;
-      const colBadge = `<span class="collection-badge">${escapeHTML(src.collection || "default")}</span>`;
+      const colName = src.collection || "";
+      const colBadge = colName
+        ? `<span class="collection-badge" title="${escapeHTML(colName)}">${escapeHTML(folderBaseName(colName))}</span>`
+        : "";
       const pathTitle = src.source_path ? `${src.name} (${src.source_path})` : src.name;
       main.innerHTML = `
         <div class="source-title-row">
@@ -484,21 +562,34 @@
     el.previewModal.classList.remove("hidden");
   }
 
-  async function uploadFiles(files) {
-    for (const file of files) {
-      const fd = new FormData();
-      fd.append("file", file);
-      showToast(`Indexing ${file.name}...`);
-      scheduleNextPoll(400);
-      try {
-        const res = await fetch("/api/sources/upload", { method: "POST", body: fd });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "upload failed");
-        await refreshStatusAndSources({ suppressCompleteToast: true });
-        showToast(`Indexed ${data.source.name}`);
-      } catch (err) {
-        showToast(`${file.name}: ${err.message}`);
+  async function addDirectory(e) {
+    e.preventDefault();
+    const dirPath = el.dirPathInput.value.trim();
+    if (!dirPath) return;
+
+    el.btnAddDir.disabled = true;
+    el.btnAddDir.textContent = "Adding...";
+    try {
+      const res = await fetch("/api/dirs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: dirPath }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "failed to add folder");
+      el.dirPathInput.value = "";
+      await refreshStatusAndSources({ suppressCompleteToast: true });
+      if (data.indexing) {
+        scheduleNextPoll(350);
+        showToast(`Indexing ${data.dir.path}...`);
+      } else {
+        showToast("Folder added — indexing will start once models finish loading");
       }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      el.btnAddDir.disabled = false;
+      el.btnAddDir.textContent = "Add";
     }
   }
 
@@ -912,25 +1003,7 @@
       renderSources();
     });
 
-    el.dropzone.addEventListener("click", () => el.fileInput.click());
-    el.fileInput.addEventListener("change", () => {
-      if (el.fileInput.files.length > 0) {
-        uploadFiles(el.fileInput.files);
-        el.fileInput.value = "";
-      }
-    });
-    el.dropzone.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      el.dropzone.classList.add("drag-over");
-    });
-    el.dropzone.addEventListener("dragleave", () => el.dropzone.classList.remove("drag-over"));
-    el.dropzone.addEventListener("drop", (e) => {
-      e.preventDefault();
-      el.dropzone.classList.remove("drag-over");
-      if (e.dataTransfer && e.dataTransfer.files.length > 0) {
-        uploadFiles(e.dataTransfer.files);
-      }
-    });
+    el.dirForm.addEventListener("submit", addDirectory);
 
     el.btnSelectAll.addEventListener("click", () => {
       state.sources.forEach((s) => state.selectedIDs.add(s.id));
